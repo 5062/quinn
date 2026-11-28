@@ -8,8 +8,8 @@ not intended for upstream submission.
 
 ## Revision
 
-The branch `moq-trace/quinn-0.11` starts at `a96949f6`, the `quinn-proto-0.11.16`
-release the relays build against.
+The branch `moq-trace/quinn-0.11` includes upstream `8192ed3`, which ships Quinn
+0.11.12, quinn-proto 0.11.19, and quinn-udp 0.5.16.
 
 ## What the instrumentation emits
 
