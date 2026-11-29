@@ -15,14 +15,15 @@ The branch `moq-trace/quinn-0.11` includes upstream `8192ed3`, which ships Quinn
 
 | Call site | Emission |
 | --- | --- |
-| `quinn-udp` `send` and `recv` on Unix | `udp_socket` around each `sendmsg`, `sendmsg_x`, `recvmmsg`, `recvmsg_x`, or `recvmsg`, with buffers, GSO and GRO datagrams, and bytes; TX names the connection whose transmit it sends, and a `MSG_TRUNC` read is the call's success |
+| `quinn-udp` `send` on Unix other than Apple, OpenBSD, and NetBSD | `udp_socket` around each `sendmsg`, with buffers, GSO datagrams, and bytes, naming the connection whose transmit it sends |
+| `quinn-udp` `recv` on Unix | `udp_socket` around each `recvmmsg`, `recvmsg_x`, or `recvmsg`, with buffers, GRO datagrams, and bytes; a `MSG_TRUNC` read is the call's success |
 | `Endpoint::handle_at` | the read's completion and the parse of the first packet's header, carried with the datagram |
 | `quinn` endpoint driver | the instant a datagram is handed to its connection's task |
 | `Connection::handle_event`, `handle_coalesced`, `handle_decode`, `handle_packet` | RX packet from the read's completion: `read_queue`, `header_parse`, `routing`, `scheduling`, `header_unprotect`, `payload_decrypt`, one `frame_process` per frame other than padding, and its outcome |
 | `Connection::handle_first_packet` | the stages of the packet that created a server connection, measured in the endpoint and the application's accept before the connection existed |
 | `process_payload` STREAM handling | RX `quic_stream_frame`, `success` when the stream buffered the bytes, `dropped` when the stream was closed or stopped, and `malformed` when processing it failed |
 | `PacketBuilder` | TX packet from the start of its encoding: `frame_encode`, its STREAM frames with their retransmission flag, `packet_encrypt`, then `send_queue` |
-| `quinn` connection driver, `AsyncUdpSocket::try_send_timed` | TX packet end at the completion of the send that carried its transmit, or `dropped` when that send failed |
+| `quinn` connection driver, `quinn_udp::quic_trace_send` | TX packet end at the completion of the last send system call that carried its transmit, or `dropped` when the kernel refused it; where sends are not traced, the end is when the send returned |
 | `ConnectionRef::new`, migration and its revert | `quic_connection_path` |
 | `Connection::poll_transmit` | `quic_send_blocked` for the first of amplification, the congestion window, and pacing that keeps data from being sent |
 | stream writes, `MAX_DATA`, `MAX_STREAM_DATA`, acknowledgments | per stream `quic_send_blocked` while the stream's own flow control, the connection's, or the send window blocks a write |
