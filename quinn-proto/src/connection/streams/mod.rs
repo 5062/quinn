@@ -355,7 +355,7 @@ impl<'a> SendStream<'a> {
             &mut stream.quic_trace_stream_flow_control_blocked,
             &mut stream.quic_trace_connection_blocked,
         ] {
-            std::mem::replace(interval, quic_trace::SendBlockedTrace::disabled()).finish();
+            state::quic_trace_end_send_blocked(interval);
         }
         self.state.quic_trace_update_write_blocked();
         self.pending.reset_stream.push((self.id, error_code));

@@ -826,9 +826,13 @@ impl RecvState {
                                 Some(DatagramEvent::ConnectionEvent(handle, mut event)) => {
                                     // Ignoring errors from dropped connections that haven't yet been cleaned up
                                     received_connection_packet = true;
-                                    let sender = self.connections.senders.get_mut(&handle).unwrap();
                                     event.quic_trace_record_enqueued();
-                                    let _ = sender.send(ConnectionEvent::Proto(event));
+                                    let _ = self
+                                        .connections
+                                        .senders
+                                        .get_mut(&handle)
+                                        .unwrap()
+                                        .send(ConnectionEvent::Proto(event));
                                 }
                                 Some(DatagramEvent::Response(transmit)) => {
                                     respond(transmit, &response_buffer, socket);

@@ -852,11 +852,7 @@ impl StreamsState {
             .map(get_or_insert_send(max_send_data))
         {
             if ss.increase_max_data(offset) {
-                mem::replace(
-                    &mut ss.quic_trace_stream_flow_control_blocked,
-                    quic_trace::SendBlockedTrace::disabled(),
-                )
-                .finish();
+                quic_trace_end_send_blocked(&mut ss.quic_trace_stream_flow_control_blocked);
                 if write_limit > 0 {
                     self.events.push_back(StreamEvent::Writable { id });
                 } else if !ss.connection_blocked {
@@ -949,7 +945,7 @@ impl StreamsState {
         if interval.reason() == reason {
             return;
         }
-        mem::replace(interval, quic_trace::SendBlockedTrace::disabled()).finish();
+        quic_trace_end_send_blocked(interval);
         if let Some(reason) = reason {
             *interval =
                 self.quic_trace
@@ -980,11 +976,7 @@ impl StreamsState {
 
                 debug_assert!(stream.connection_blocked);
                 stream.connection_blocked = false;
-                mem::replace(
-                    &mut stream.quic_trace_connection_blocked,
-                    quic_trace::SendBlockedTrace::disabled(),
-                )
-                .finish();
+                quic_trace_end_send_blocked(&mut stream.quic_trace_connection_blocked);
 
                 // If it's no longer sensible to write to a stream (even to detect an error) then don't
                 // report it.
@@ -1190,10 +1182,15 @@ pub(crate) fn quic_trace_update_send_blocked(
     blocked: bool,
 ) {
     if !blocked {
-        mem::replace(interval, quic_trace::SendBlockedTrace::disabled()).finish();
+        quic_trace_end_send_blocked(interval);
     } else if interval.reason().is_none() {
         *interval = handle.send_blocked(connection_id, reason, stream_id);
     }
+}
+
+/// End `interval`, if one is open
+pub(super) fn quic_trace_end_send_blocked(interval: &mut quic_trace::SendBlockedTrace) {
+    mem::replace(interval, quic_trace::SendBlockedTrace::disabled()).finish();
 }
 
 #[cfg(test)]
