@@ -205,7 +205,7 @@ impl UdpSocketState {
     /// If you would like to handle these errors yourself, use [`UdpSocketState::try_send`]
     /// instead.
     pub fn send(&self, socket: UdpSockRef<'_>, transmit: &Transmit<'_>) -> io::Result<()> {
-        match send(self, socket.0, transmit, None).0 {
+        match send(self, socket.0, transmit) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(e),
             // - EMSGSIZE is expected for MTU probes. Future work might be able to avoid
@@ -221,23 +221,7 @@ impl UdpSocketState {
 
     /// Sends a [`Transmit`] on the given socket without any additional error handling.
     pub fn try_send(&self, socket: UdpSockRef<'_>, transmit: &Transmit<'_>) -> io::Result<()> {
-        send(self, socket.0, transmit, None).0
-    }
-
-    /// Sends a [`Transmit`] like [`UdpSocketState::try_send`], and also returns when the
-    /// final send system call returned, on the quic_trace clock.
-    ///
-    /// The result is the system call's own, before any error policy, so a caller can tell
-    /// a datagram the kernel accepted from one it discarded. Each system call is recorded
-    /// as a `quic_trace:udp_socket` operation for `connection_id`, ending at the returned
-    /// instant, so the packets the transmit carried can end at exactly that instant.
-    pub fn try_send_timed(
-        &self,
-        socket: UdpSockRef<'_>,
-        transmit: &Transmit<'_>,
-        connection_id: Option<u64>,
-    ) -> (io::Result<()>, Option<u64>) {
-        send(self, socket.0, transmit, connection_id)
+        send(self, socket.0, transmit)
     }
 
     /// Receives datagrams into `bufs`, one [`RecvMeta`] per buffer filled.
@@ -323,16 +307,12 @@ fn send(
     state: &UdpSocketState,
     io: SockRef<'_>,
     transmit: &Transmit<'_>,
-    connection_id: Option<u64>,
-) -> (io::Result<()>, Option<u64>) {
+) -> io::Result<()> {
     #[allow(unused_mut)] // only mutable on FreeBSD
     let mut encode_src_ip = true;
     #[cfg(target_os = "freebsd")]
     {
-        let addr = match io.local_addr() {
-            Ok(addr) => addr,
-            Err(e) => return (Err(e), None),
-        };
+        let addr = io.local_addr()?;
         let is_ipv4 = addr.family() == libc::AF_INET as libc::sa_family_t;
         if is_ipv4 {
             if let Some(socket) = addr.as_socket_ipv4() {
@@ -355,14 +335,16 @@ fn send(
     );
 
     loop {
-        let mut trace_call =
-            quic_trace::global().socket_call(quic_trace::Direction::Tx, connection_id);
+        let mut trace_call = quic_trace::global().socket_call(
+            quic_trace::Direction::Tx,
+            crate::quic_trace_send_connection(),
+        );
         let n = unsafe { libc::sendmsg(io.as_raw_fd(), &msg_hdr, 0) };
-        let sent_ns = trace_call.returned();
+        crate::quic_trace_record_send(trace_call.returned(), n >= 0);
 
         if n >= 0 {
             trace_call.succeeded(transmit_stats(transmit));
-            return (Ok(()), sent_ns);
+            return Ok(());
         }
 
         let e = io::Error::last_os_error();
@@ -370,7 +352,7 @@ fn send(
         match e.kind() {
             // Retry the transmission
             io::ErrorKind::Interrupted => continue,
-            io::ErrorKind::WouldBlock => return (Err(e), sent_ns),
+            io::ErrorKind::WouldBlock => return Err(e),
             _ => {
                 // Some network adapters and drivers do not support GSO. Unfortunately, Linux
                 // offers no easy way for us to detect this short of an EIO or sometimes EINVAL
@@ -405,19 +387,14 @@ fn send(
                     continue;
                 }
 
-                return (Err(e), sent_ns);
+                return Err(e);
             }
         }
     }
 }
 
 #[cfg(apple_fast)]
-fn send(
-    state: &UdpSocketState,
-    io: SockRef<'_>,
-    transmit: &Transmit<'_>,
-    connection_id: Option<u64>,
-) -> (io::Result<()>, Option<u64>) {
+fn send(state: &UdpSocketState, io: SockRef<'_>, transmit: &Transmit<'_>) -> io::Result<()> {
     let mut hdrs = unsafe { mem::zeroed::<[msghdr_x; BATCH_SIZE]>() };
     let mut iovs = unsafe { mem::zeroed::<[libc::iovec; BATCH_SIZE]>() };
     let mut ctrls = [cmsg::Aligned([0u8; CMSG_LEN]); BATCH_SIZE];
@@ -450,33 +427,23 @@ fn send(
         cnt += 1;
     }
     loop {
-        let mut trace_call =
-            quic_trace::global().socket_call(quic_trace::Direction::Tx, connection_id);
         let n = unsafe { sendmsg_x(io.as_raw_fd(), hdrs.as_ptr(), cnt as u32, 0) };
-        let sent_ns = trace_call.returned();
 
         if n >= 0 {
-            trace_call.succeeded(transmit_stats(transmit));
-            return (Ok(()), sent_ns);
+            return Ok(());
         }
 
         let e = io::Error::last_os_error();
-        trace_call.failed(&e);
         match e.kind() {
             // Retry the transmission
             io::ErrorKind::Interrupted => continue,
-            _ => return (Err(e), sent_ns),
+            _ => return Err(e),
         }
     }
 }
 
 #[cfg(any(target_os = "openbsd", target_os = "netbsd", apple_slow))]
-fn send(
-    state: &UdpSocketState,
-    io: SockRef<'_>,
-    transmit: &Transmit<'_>,
-    connection_id: Option<u64>,
-) -> (io::Result<()>, Option<u64>) {
+fn send(state: &UdpSocketState, io: SockRef<'_>, transmit: &Transmit<'_>) -> io::Result<()> {
     let mut hdr: libc::msghdr = unsafe { mem::zeroed() };
     let mut iov: libc::iovec = unsafe { mem::zeroed() };
     let mut ctrl = cmsg::Aligned([0u8; CMSG_LEN]);
@@ -491,22 +458,17 @@ fn send(
         state.sendmsg_einval(),
     );
     loop {
-        let mut trace_call =
-            quic_trace::global().socket_call(quic_trace::Direction::Tx, connection_id);
         let n = unsafe { libc::sendmsg(io.as_raw_fd(), &hdr, 0) };
-        let sent_ns = trace_call.returned();
 
         if n >= 0 {
-            trace_call.succeeded(transmit_stats(transmit));
-            return (Ok(()), sent_ns);
+            return Ok(());
         }
 
         let e = io::Error::last_os_error();
-        trace_call.failed(&e);
         match e.kind() {
             // Retry the transmission
             io::ErrorKind::Interrupted => continue,
-            _ => return (Err(e), sent_ns),
+            _ => return Err(e),
         }
     }
 }

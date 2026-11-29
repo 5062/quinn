@@ -27,6 +27,7 @@
 #![warn(unreachable_pub)]
 #![warn(clippy::use_self)]
 
+use std::cell::Cell;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 #[cfg(unix)]
 use std::os::unix::io::AsFd;
@@ -135,6 +136,45 @@ impl Default for RecvMeta {
             dst_ip: None,
             quic_trace_read_ns: None,
         }
+    }
+}
+
+thread_local! {
+    // The connection whose transmit this thread is sending, named on the
+    // `quic_trace:udp_socket` event of each send system call.
+    static QUIC_TRACE_SEND_CONNECTION: Cell<Option<u64>> = const { Cell::new(None) };
+    // When this thread's last traced send system call returned, and whether the
+    // kernel accepted its datagrams.
+    static QUIC_TRACE_LAST_SEND: Cell<Option<(u64, bool)>> = const { Cell::new(None) };
+}
+
+/// Run `send` as connection `connection_id`'s transmit, returning its result and when its
+/// last send system call returned on the `quic_trace` clock, with whether the kernel
+/// accepted the datagrams
+///
+/// [`UdpSocketState::send`] reports success for datagrams the kernel discarded, so the
+/// flag is the system call's own. `None` when tracing is off, when no system call was
+/// made, or on a platform whose sends are not traced.
+pub fn quic_trace_send<R>(
+    connection_id: Option<u64>,
+    send: impl FnOnce() -> R,
+) -> (R, Option<(u64, bool)>) {
+    QUIC_TRACE_SEND_CONNECTION.set(connection_id);
+    QUIC_TRACE_LAST_SEND.set(None);
+    let result = send();
+    QUIC_TRACE_SEND_CONNECTION.set(None);
+    (result, QUIC_TRACE_LAST_SEND.take())
+}
+
+#[allow(dead_code)] // only the Linux send is traced
+fn quic_trace_send_connection() -> Option<u64> {
+    QUIC_TRACE_SEND_CONNECTION.get()
+}
+
+#[allow(dead_code)] // only the Linux send is traced
+fn quic_trace_record_send(sent_ns: Option<u64>, accepted: bool) {
+    if let Some(sent_ns) = sent_ns {
+        QUIC_TRACE_LAST_SEND.set(Some((sent_ns, accepted)));
     }
 }
 

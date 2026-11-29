@@ -1000,6 +1000,21 @@ impl std::ops::Deref for ConnectionRef {
     }
 }
 
+/// End the traced packets a transmit carried when its send system call returned: sent if
+/// the kernel accepted them, otherwise dropped. A platform whose sends are not traced
+/// reports no instant, so the packets end now, as the send's result says.
+fn end_quic_trace_send(trace: quic_trace::PendingSend, sent: Option<(u64, bool)>, ok: bool) {
+    if trace.is_empty() {
+        return;
+    }
+    let (at_ns, accepted) = sent.unwrap_or_else(|| (quic_trace::now_ns(), ok));
+    if ok && accepted {
+        trace.sent(at_ns);
+    } else {
+        trace.dropped(at_ns);
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ConnectionInner {
     pub(crate) state: Mutex<State>,
@@ -1088,43 +1103,31 @@ impl State {
             }
 
             let len = t.size;
-            // The send reports its system call's own result, so a datagram the kernel
-            // discarded is never traced as sent. The packets the transmit carried end when
-            // that call returned.
-            let (send_result, sent_ns) = self.socket.try_send_timed(
-                &udp_transmit(&t, &self.send_buffer[..len]),
-                Some(self.inner.quic_trace_connection_id()),
-            );
-            // A transmit holds traced packets only while tracing is on, so the instant is
-            // missing only when tracing turned off in between, and nothing reads the clock
-            // for a transmit without traced packets.
-            let sent_at = |trace: &quic_trace::PendingSend| {
-                (!trace.is_empty()).then(|| sent_ns.unwrap_or_else(quic_trace::now_ns))
-            };
-            match send_result {
-                Ok(()) => {
-                    if let Some(at_ns) = sent_at(&trace) {
-                        trace.sent(at_ns);
-                    }
-                }
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    // We thought the socket was writable, but it wasn't. Retry so that either
-                    // another `poll_writable` call determines that the socket is indeed not
-                    // writable and registers us for a wakeup, or the send succeeds if this
-                    // really was just a transient failure.
-                    self.buffered_transmit = Some((t, trace));
-                    continue;
-                }
+            // The packets the transmit carried end when its send system call returned. The
+            // socket's error policy can report success for datagrams the kernel discarded,
+            // so the call's own result decides whether they were sent.
+            let (result, sent) =
+                udp::quic_trace_send(Some(self.inner.quic_trace_connection_id()), || {
+                    self.socket
+                        .try_send(&udp_transmit(&t, &self.send_buffer[..len]))
+                });
+            let retry = match result {
+                Ok(()) => false,
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => true,
                 Err(e) => {
-                    // UDP is unreliable, so a failed send is logged and the transmit
-                    // discarded, as `quinn-udp` did before reporting the system call's own
-                    // result. Path MTU probes routinely fail with `EMSGSIZE`.
-                    if let Some(at_ns) = sent_at(&trace) {
-                        trace.dropped(at_ns);
-                    }
-                    tracing::debug!("send failed: {e}");
+                    end_quic_trace_send(trace, sent, false);
+                    return Err(e);
                 }
+            };
+            if retry {
+                // We thought the socket was writable, but it wasn't. Retry so that either another
+                // `poll_writable` call determines that the socket is indeed not writable and
+                // registers us for a wakeup, or the send succeeds if this really was just a
+                // transient failure.
+                self.buffered_transmit = Some((t, trace));
+                continue;
             }
+            end_quic_trace_send(trace, sent, true);
 
             if transmits >= MAX_TRANSMIT_DATAGRAMS {
                 // TODO: What isn't ideal here yet is that if we don't poll all
