@@ -95,6 +95,8 @@ pub use crate::send_stream::{SendStream, StoppedError, WriteError};
 #[cfg(test)]
 mod tests;
 
+// `Proto` carries the datagram's `quic_trace` timing inline; see `ConnectionEventInner`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 enum ConnectionEvent {
     Close {

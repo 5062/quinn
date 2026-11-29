@@ -8,6 +8,9 @@ use crate::{Instant, MAX_CID_SIZE, ResetToken, coding::BufExt, packet::PartialDe
 #[derive(Debug)]
 pub struct ConnectionEvent(pub(crate) ConnectionEventInner);
 
+// The datagram variant holds its `quic_trace` timing inline: boxing it would add an
+// allocation to every traced datagram inside the receive path the trace measures.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub(crate) enum ConnectionEventInner {
     /// A datagram has been received for the Connection
