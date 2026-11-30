@@ -30,7 +30,10 @@ impl Runtime for TokioRuntime {
     fn wrap_udp_socket(&self, sock: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
         #[cfg(quinn_dpdk)]
         if std::env::var_os("QUINN_DPDK_EAL").is_some() {
-            return super::dpdk::from_env(sock);
+            // One transmit queue per worker, since quinn's drivers send from workers.
+            let workers =
+                tokio::runtime::Handle::try_current().map_or(1, |h| h.metrics().num_workers());
+            return super::dpdk::from_env(sock, workers.try_into().unwrap_or(u16::MAX));
         }
         Ok(Arc::new(UdpSocket {
             inner: udp::UdpSocketState::new((&sock).into())?,

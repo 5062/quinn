@@ -7,7 +7,9 @@
 //! needs a gateway MAC. The port should be a NIC port dedicated to the bench:
 //! no flow rules isolate the socket's traffic from the kernel's. One polling thread per port
 //! busy-reads the receive queue on DPDK's main lcore (`-l`) and hands datagrams
-//! to the bound sockets; sends go straight to the transmit queue under a lock.
+//! to the bound sockets. A send writes its frames straight into DPDK's packet
+//! buffers and goes out on the sending thread's own transmit queue; threads
+//! share queues, each under its own lock, only when there are more of them.
 //!
 //! Built only with `QUINN_BUILD_DPDK=1` in the build environment, which needs
 //! DPDK through `pkg-config` (libdpdk).
@@ -18,12 +20,16 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    ffi::{CString, c_char, c_int},
+    ffi::{CString, c_char, c_int, c_void},
     fmt, io,
     io::IoSliceMut,
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     pin::Pin,
-    sync::{Arc, Mutex},
+    ptr, slice,
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll, Waker},
     thread,
 };
@@ -42,22 +48,31 @@ const HEADERS: usize = 14 + 20 + 8;
 const INBOX_LIMIT: usize = 8192;
 
 mod ffi {
-    use std::ffi::{c_char, c_int};
+    use std::ffi::{c_char, c_int, c_void};
 
     extern "C" {
         pub(super) fn qd_init(argc: c_int, argv: *mut *mut c_char) -> c_int;
         pub(super) fn qd_pin_main_lcore() -> c_int;
-        pub(super) fn qd_port_start(port: u16, mac: *mut u8) -> c_int;
+        pub(super) fn qd_port_start(port: u16, tx_queues: *mut u16, mac: *mut u8) -> c_int;
         pub(super) fn qd_ring_pair(a: *mut u16, b: *mut u16) -> c_int;
         pub(super) fn qd_rx(port: u16, buf: *mut u8, stride: u16, lens: *mut u16, max: u16) -> u16;
-        pub(super) fn qd_tx(
+        pub(super) fn qd_tx_alloc(
             port: u16,
-            frames: *const u8,
-            stride: u16,
             lens: *const u16,
             n: u16,
-        ) -> u16;
+            mbufs: *mut *mut c_void,
+            data: *mut *mut u8,
+        ) -> c_int;
+        pub(super) fn qd_tx_send(port: u16, queue: u16, mbufs: *mut *mut c_void, n: u16) -> u16;
     }
+}
+
+static NEXT_TX_QUEUE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// This thread's transmit queue, modulo a device's queue count: threads take
+    /// queues in the order they first send.
+    static TX_QUEUE: usize = NEXT_TX_QUEUE.fetch_add(1, Ordering::Relaxed);
 }
 
 fn check(rc: c_int) -> io::Result<()> {
@@ -96,8 +111,12 @@ pub fn init(args: &[&str]) -> io::Result<()> {
 /// - `QUINN_DPDK_GATEWAY_MAC`: where to send to a peer not heard from yet.
 ///
 /// The socket takes `socket`'s UDP port and keeps `socket` open so the kernel
-/// does not hand that port to anyone else.
-pub(super) fn from_env(socket: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+/// does not hand that port to anyone else. The device that the first call starts
+/// gets `tx_queues` transmit queues, one per thread expected to send.
+pub(super) fn from_env(
+    socket: std::net::UdpSocket,
+    tx_queues: u16,
+) -> io::Result<Arc<dyn AsyncUdpSocket>> {
     static DEVICE: Mutex<Option<Arc<Device>>> = Mutex::new(None);
     let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidInput, what.to_owned());
     let mut device = DEVICE.lock().unwrap();
@@ -122,7 +141,9 @@ pub(super) fn from_env(socket: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncU
                 Ok(m) => Some(parse_mac(&m).ok_or_else(|| invalid("bad QUINN_DPDK_GATEWAY_MAC"))?),
                 Err(_) => None,
             };
-            device.insert(Device::start(port, ip, gateway)?).clone()
+            device
+                .insert(Device::start(port, ip, gateway, tx_queues)?)
+                .clone()
         }
     };
     let local = socket.local_addr()?;
@@ -145,10 +166,10 @@ pub struct Device {
     mac: [u8; 6],
     ip: Ipv4Addr,
     gateway: Option<[u8; 6]>,
-    /// Serializes sends, since a DPDK transmit queue is not thread safe.
-    tx: Mutex<()>,
+    /// One lock per transmit queue, since a DPDK transmit queue is not thread safe.
+    tx: Box<[Mutex<()>]>,
     sockets: Mutex<HashMap<u16, Arc<Inbox>>>,
-    neighbors: Mutex<HashMap<Ipv4Addr, [u8; 6]>>,
+    neighbors: RwLock<HashMap<Ipv4Addr, [u8; 6]>>,
 }
 
 impl fmt::Debug for Device {
@@ -163,17 +184,26 @@ impl fmt::Debug for Device {
 impl Device {
     /// Starts DPDK port `port` answering on `ip`, and its polling thread, which
     /// runs for the rest of the process. Call [`init`] first.
-    pub fn start(port: u16, ip: Ipv4Addr, gateway: Option<[u8; 6]>) -> io::Result<Arc<Self>> {
+    ///
+    /// The port gets `tx_queues` transmit queues, or as many as its driver has
+    /// if fewer, so that many sending threads never wait on one another.
+    pub fn start(
+        port: u16,
+        ip: Ipv4Addr,
+        gateway: Option<[u8; 6]>,
+        tx_queues: u16,
+    ) -> io::Result<Arc<Self>> {
         let mut mac = [0; 6];
-        check(unsafe { ffi::qd_port_start(port, mac.as_mut_ptr()) })?;
+        let mut queues = tx_queues;
+        check(unsafe { ffi::qd_port_start(port, &mut queues, mac.as_mut_ptr()) })?;
         let device = Arc::new(Self {
             port,
             mac,
             ip,
             gateway,
-            tx: Mutex::new(()),
+            tx: (0..queues).map(|_| Mutex::new(())).collect(),
             sockets: Mutex::new(HashMap::new()),
-            neighbors: Mutex::new(HashMap::new()),
+            neighbors: RwLock::new(HashMap::new()),
         });
         let polled = device.clone();
         thread::Builder::new()
@@ -244,23 +274,52 @@ impl Device {
                     self.deliver(frame, at);
                 } else if let Some((reply, asker, asker_mac)) = arp_reply(frame, self.mac, self.ip)
                 {
-                    self.neighbors.lock().unwrap().insert(asker, asker_mac);
-                    let _tx = self.tx.lock().unwrap();
-                    let len = reply.len() as u16;
-                    unsafe { ffi::qd_tx(self.port, reply.as_ptr(), len, &len, 1) };
+                    self.neighbors.write().unwrap().insert(asker, asker_mac);
+                    self.transmit(&[reply.len() as u16], |frame| frame.copy_from_slice(&reply));
                 }
             }
         }
+    }
+
+    /// Sends one frame per entry of `lens`, which `fill` writes straight into the
+    /// NIC's buffers. Frames the pool or queue has no room for are dropped, like a
+    /// full socket buffer; quinn recovers them as loss.
+    fn transmit(&self, lens: &[u16], mut fill: impl FnMut(&mut [u8])) {
+        assert!(lens.len() <= BURST);
+        let mut mbufs = [ptr::null_mut::<c_void>(); BURST];
+        let mut data = [ptr::null_mut::<u8>(); BURST];
+        let n = lens.len() as u16;
+        let rc = unsafe {
+            ffi::qd_tx_alloc(
+                self.port,
+                lens.as_ptr(),
+                n,
+                mbufs.as_mut_ptr(),
+                data.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return;
+        }
+        for (i, &len) in lens.iter().enumerate() {
+            // qd_tx_alloc gave each mbuf `len` bytes of data that nothing else holds.
+            fill(unsafe { slice::from_raw_parts_mut(data[i], len.into()) });
+        }
+        let queue = TX_QUEUE.with(|q| *q) % self.tx.len();
+        let _tx = self.tx[queue].lock().unwrap();
+        // shortcut: refused frames are dropped uncounted; count them if drops show in benches.
+        unsafe { ffi::qd_tx_send(self.port, queue as u16, mbufs.as_mut_ptr(), n) };
     }
 
     fn deliver(&self, frame: Frame<'_>, at: Option<u64>) {
         if frame.dst_ip != self.ip || (frame.dst_mac != self.mac && frame.dst_mac != [0xff; 6]) {
             return;
         }
-        self.neighbors
-            .lock()
-            .unwrap()
-            .insert(*frame.src.ip(), frame.src_mac);
+        // Sends read this map, so it is written only when a peer's MAC changes.
+        let ip = *frame.src.ip();
+        if self.neighbors.read().unwrap().get(&ip) != Some(&frame.src_mac) {
+            self.neighbors.write().unwrap().insert(ip, frame.src_mac);
+        }
         let Some(inbox) = self.sockets.lock().unwrap().get(&frame.dst_port).cloned() else {
             return;
         };
@@ -364,42 +423,33 @@ impl AsyncUdpSocket for DpdkSocket {
         let device = &*self.device;
         let dst_mac = device
             .neighbors
-            .lock()
+            .read()
             .unwrap()
             .get(dst.ip())
             .copied()
             .or(device.gateway)
             .ok_or(io::ErrorKind::HostUnreachable)?;
         let segment = transmit.segment_size.unwrap_or(transmit.contents.len());
-        if HEADERS + segment > STRIDE {
+        let segments = transmit.contents.len().div_ceil(segment);
+        if HEADERS + segment > STRIDE || segments > BURST {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let ecn = transmit.ecn.map_or(0, |e| e as u8);
-        let mut frames = vec![0u8; STRIDE * transmit.contents.len().div_ceil(segment).max(1)];
-        let mut lens = Vec::with_capacity(BURST);
-        for (i, payload) in transmit.contents.chunks(segment).enumerate() {
-            let frame = &mut frames[i * STRIDE..];
-            let header = Header {
-                dst_mac,
-                src_mac: device.mac,
-                src: SocketAddrV4::new(device.ip, self.port),
-                dst,
-                ecn,
-            };
-            lens.push(write(frame, &header, payload) as u16);
+        let payloads = || transmit.contents.chunks(segment);
+        let mut lens = [0u16; BURST];
+        for (len, payload) in lens.iter_mut().zip(payloads()) {
+            *len = (HEADERS + payload.len()) as u16;
         }
-        let _tx = device.tx.lock().unwrap();
-        // shortcut: frames the NIC queue refuses are dropped, like a full socket buffer;
-        // quinn recovers them as loss. Add backpressure if drops show in benches.
-        unsafe {
-            ffi::qd_tx(
-                device.port,
-                frames.as_ptr(),
-                STRIDE as u16,
-                lens.as_ptr(),
-                lens.len() as u16,
-            )
+        let header = Header {
+            dst_mac,
+            src_mac: device.mac,
+            src: SocketAddrV4::new(device.ip, self.port),
+            dst,
+            ecn: transmit.ecn.map_or(0, |e| e as u8),
         };
+        let mut payloads = payloads();
+        device.transmit(&lens[..segments], |frame| {
+            write(frame, &header, payloads.next().unwrap());
+        });
         Ok(())
     }
 

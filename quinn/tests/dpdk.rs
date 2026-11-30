@@ -26,10 +26,11 @@ async fn echo_over_ring_pair() {
     let (a, b) = dpdk::Device::ring_pair().unwrap();
     let server_ip = Ipv4Addr::new(10, 0, 0, 1);
     // The server learns the client's MAC from its first packet; only the client
-    // needs a gateway, and broadcast reaches the other end of the pair.
-    let server_device = dpdk::Device::start(a, server_ip, None).unwrap();
+    // needs a gateway, and broadcast reaches the other end of the pair. Each ring
+    // port has 4 transmit queues, so the two workers send on separate ones.
+    let server_device = dpdk::Device::start(a, server_ip, None, 4).unwrap();
     let client_device =
-        dpdk::Device::start(b, Ipv4Addr::new(10, 0, 0, 2), Some([0xff; 6])).unwrap();
+        dpdk::Device::start(b, Ipv4Addr::new(10, 0, 0, 2), Some([0xff; 6]), 4).unwrap();
 
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());

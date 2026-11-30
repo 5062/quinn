@@ -1,6 +1,7 @@
 // A thin C layer over the DPDK calls that are static inline in its headers, so
-// the Rust socket in src/runtime/dpdk.rs can call them. Frames are copied in and
-// out of mbufs; the Rust side never sees an mbuf.
+// the Rust socket in src/runtime/dpdk.rs can call them. Received frames are
+// copied out of mbufs; frames to send are written straight into mbufs, which the
+// Rust side holds only as opaque pointers.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -20,6 +21,8 @@
 #define QD_MAX_PORTS 32
 #define QD_RING_SIZE 1024
 #define QD_BURST 64
+// Ring ports get this many TX queues; the rings allow several producers.
+#define QD_RING_TX_QUEUES 4
 
 static struct rte_mempool *pools[QD_MAX_PORTS];
 
@@ -43,27 +46,40 @@ int qd_pin_main_lcore(void) {
     return -pthread_setaffinity_np(pthread_self(), sizeof(cpus), &cpus);
 }
 
-// Configures one RX and one TX queue on `port`, starts it, and writes its MAC.
-int qd_port_start(uint16_t port, uint8_t mac_out[6]) {
+// Configures one RX queue and up to `*tx_queues` TX queues on `port` (fewer if
+// the driver has fewer), starts it, and writes back the TX queue count and MAC.
+int qd_port_start(uint16_t port, uint16_t *tx_queues, uint8_t mac_out[6]) {
     if (port >= QD_MAX_PORTS || !rte_eth_dev_is_valid_port(port)) {
         return -ENODEV;
     }
+    struct rte_eth_dev_info info;
+    int rc = rte_eth_dev_info_get(port, &info);
+    if (rc < 0) return rc;
+    uint16_t queues = *tx_queues;
+    if (queues > info.max_tx_queues) queues = info.max_tx_queues;
+    if (queues == 0) queues = 1;
+    // A driver may hold a ring of sent mbufs per TX queue until it reclaims them,
+    // on top of the RX ring and the bursts senders are filling.
+    unsigned mbufs = (queues + 2u) * QD_RING_SIZE - 1;
     char name[RTE_MEMPOOL_NAMESIZE];
     snprintf(name, sizeof(name), "quinn_dpdk_%u", port);
-    pools[port] = rte_pktmbuf_pool_create(name, 8191, 256, 0, RTE_MBUF_DEFAULT_BUF_SIZE,
+    pools[port] = rte_pktmbuf_pool_create(name, mbufs, 256, 0, RTE_MBUF_DEFAULT_BUF_SIZE,
                                           rte_eth_dev_socket_id(port));
     if (pools[port] == NULL) {
         return -rte_errno;
     }
     struct rte_eth_conf conf;
     memset(&conf, 0, sizeof(conf));
-    int rc = rte_eth_dev_configure(port, 1, 1, &conf);
+    rc = rte_eth_dev_configure(port, 1, queues, &conf);
     if (rc < 0) return rc;
     int socket = rte_eth_dev_socket_id(port);
     rc = rte_eth_rx_queue_setup(port, 0, QD_RING_SIZE, socket, NULL, pools[port]);
     if (rc < 0) return rc;
-    rc = rte_eth_tx_queue_setup(port, 0, QD_RING_SIZE, socket, NULL);
-    if (rc < 0) return rc;
+    for (uint16_t q = 0; q < queues; q++) {
+        rc = rte_eth_tx_queue_setup(port, q, QD_RING_SIZE, socket, NULL);
+        if (rc < 0) return rc;
+    }
+    *tx_queues = queues;
     rc = rte_eth_dev_start(port);
     if (rc < 0) return rc;
     // Not every driver supports it; the socket filters by MAC itself.
@@ -75,7 +91,8 @@ int qd_port_start(uint16_t port, uint8_t mac_out[6]) {
     return 0;
 }
 
-// Creates two ring ports wired back to back, for tests without a NIC.
+// Creates two ring ports wired back to back, for tests without a NIC. A port's
+// TX queues all feed the one ring its peer receives from.
 int qd_ring_pair(uint16_t *a, uint16_t *b) {
     static unsigned pair_count;
     char name[RTE_RING_NAMESIZE];
@@ -88,9 +105,14 @@ int qd_ring_pair(uint16_t *a, uint16_t *b) {
         return -rte_errno;
     }
     snprintf(name, sizeof(name), "qd_a_%u", n);
-    int pa = rte_eth_from_rings(name, &ba, 1, &ab, 1, SOCKET_ID_ANY);
+    struct rte_ring *to_b[QD_RING_TX_QUEUES], *to_a[QD_RING_TX_QUEUES];
+    for (int q = 0; q < QD_RING_TX_QUEUES; q++) {
+        to_b[q] = ab;
+        to_a[q] = ba;
+    }
+    int pa = rte_eth_from_rings(name, &ba, 1, to_b, QD_RING_TX_QUEUES, SOCKET_ID_ANY);
     snprintf(name, sizeof(name), "qd_b_%u", n);
-    int pb = rte_eth_from_rings(name, &ab, 1, &ba, 1, SOCKET_ID_ANY);
+    int pb = rte_eth_from_rings(name, &ab, 1, to_a, QD_RING_TX_QUEUES, SOCKET_ID_ANY);
     if (pa < 0 || pb < 0) {
         return -rte_errno;
     }
@@ -116,28 +138,29 @@ uint16_t qd_rx(uint16_t port, uint8_t *buf, uint16_t stride, uint16_t *lens, uin
     return n;
 }
 
-// Sends `n` frames laid out at `stride`-byte slots in `frames`. Returns how many
-// the driver accepted; the rest are freed, as a full NIC queue drops them.
-// Callers serialize calls per port: a DPDK TX queue is not thread safe.
-uint16_t qd_tx(uint16_t port, const uint8_t *frames, uint16_t stride, const uint16_t *lens,
-               uint16_t n) {
-    struct rte_mbuf *mbufs[QD_BURST];
-    if (n > QD_BURST) n = QD_BURST;
-    uint16_t built = 0;
-    for (; built < n; built++) {
-        struct rte_mbuf *m = rte_pktmbuf_alloc(pools[port]);
-        if (m == NULL) break;
-        char *data = rte_pktmbuf_append(m, lens[built]);
-        if (data == NULL) {
-            rte_pktmbuf_free(m);
-            break;
+// Allocates `n` mbufs of `lens[i]` bytes for the caller to fill, writing each
+// mbuf to `mbufs` and its data to `data`. Returns 0, or a negative errno with
+// nothing allocated (-ENOBUFS when the pool is short).
+int qd_tx_alloc(uint16_t port, const uint16_t *lens, uint16_t n, struct rte_mbuf **mbufs,
+                uint8_t **data) {
+    if (n > QD_BURST) return -EINVAL;
+    if (n == 0) return 0;
+    if (rte_pktmbuf_alloc_bulk(pools[port], mbufs, n) != 0) return -ENOBUFS;
+    for (uint16_t i = 0; i < n; i++) {
+        data[i] = (uint8_t *)rte_pktmbuf_append(mbufs[i], lens[i]);
+        if (data[i] == NULL) {
+            rte_pktmbuf_free_bulk(mbufs, n);
+            return -EMSGSIZE;
         }
-        memcpy(data, frames + (size_t)built * stride, lens[built]);
-        mbufs[built] = m;
     }
-    uint16_t sent = rte_eth_tx_burst(port, 0, mbufs, built);
-    for (uint16_t i = sent; i < built; i++) {
-        rte_pktmbuf_free(mbufs[i]);
-    }
+    return 0;
+}
+
+// Sends `n` mbufs from qd_tx_alloc on TX queue `queue`. Returns how many the
+// driver accepted; the rest are freed, as a full NIC queue drops them.
+// Callers serialize calls per queue: a DPDK TX queue is not thread safe.
+uint16_t qd_tx_send(uint16_t port, uint16_t queue, struct rte_mbuf **mbufs, uint16_t n) {
+    uint16_t sent = rte_eth_tx_burst(port, queue, mbufs, n);
+    if (sent < n) rte_pktmbuf_free_bulk(mbufs + sent, n - sent);
     return sent;
 }
