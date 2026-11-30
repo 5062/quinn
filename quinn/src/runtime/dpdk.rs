@@ -28,10 +28,11 @@ use std::{
     ptr, slice,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll, Waker},
     thread,
+    time::{Duration, Instant},
 };
 
 use udp::{EcnCodepoint, RecvMeta, Transmit};
@@ -46,6 +47,8 @@ const BURST: usize = 64;
 const HEADERS: usize = 14 + 20 + 8;
 /// Datagrams a socket holds before new ones are dropped, like a socket buffer.
 const INBOX_LIMIT: usize = 8192;
+/// How often the polling thread logs the drop counts, when they have changed.
+const DROP_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
 mod ffi {
     use std::ffi::{c_char, c_int, c_void};
@@ -64,6 +67,7 @@ mod ffi {
             data: *mut *mut u8,
         ) -> c_int;
         pub(super) fn qd_tx_send(port: u16, queue: u16, mbufs: *mut *mut c_void, n: u16) -> u16;
+        pub(super) fn qd_port_drops(port: u16, out: *mut u64) -> c_int;
     }
 }
 
@@ -170,6 +174,12 @@ pub struct Device {
     tx: Box<[Mutex<()>]>,
     sockets: Mutex<HashMap<u16, Arc<Inbox>>>,
     neighbors: RwLock<HashMap<Ipv4Addr, [u8; 6]>>,
+    /// Frames to send dropped because the mbuf pool ran short.
+    tx_no_mbuf: AtomicU64,
+    /// Frames to send dropped because their transmit queue was full.
+    tx_queue_full: AtomicU64,
+    /// Received datagrams dropped because their socket's inbox was full.
+    rx_inbox_full: AtomicU64,
 }
 
 impl fmt::Debug for Device {
@@ -204,7 +214,22 @@ impl Device {
             tx: (0..queues).map(|_| Mutex::new(())).collect(),
             sockets: Mutex::new(HashMap::new()),
             neighbors: RwLock::new(HashMap::new()),
+            tx_no_mbuf: AtomicU64::new(0),
+            tx_queue_full: AtomicU64::new(0),
+            rx_inbox_full: AtomicU64::new(0),
         });
+        // Fewer queues than threads means threads wait on one another, so that
+        // case passes relay log filters that hide quinn's info messages.
+        if queues < tx_queues {
+            tracing::warn!(
+                port,
+                tx_queues = queues,
+                requested = tx_queues,
+                "DPDK port started with fewer TX queues than requested"
+            );
+        } else {
+            tracing::info!(port, tx_queues = queues, "DPDK port started");
+        }
         let polled = device.clone();
         thread::Builder::new()
             .name(format!("quinn-dpdk-{port}"))
@@ -253,7 +278,13 @@ impl Device {
         }
         let mut buf = vec![0u8; STRIDE * BURST];
         let mut lens = [0u16; BURST];
+        let mut reported = [0; 6];
+        let mut next_report = Instant::now() + DROP_REPORT_INTERVAL;
         loop {
+            if Instant::now() >= next_report {
+                next_report += DROP_REPORT_INTERVAL;
+                self.report_drops(&mut reported);
+            }
             let n = unsafe {
                 ffi::qd_rx(
                     self.port,
@@ -281,9 +312,47 @@ impl Device {
         }
     }
 
+    /// Logs every drop count since the port started, if any changed since
+    /// `last`. The totals are cumulative, so a killed relay's last line holds them.
+    fn report_drops(&self, last: &mut [u64; 6]) {
+        // The NIC's counts keep their last values if the driver cannot read them.
+        let mut nic: [u64; 3] = last[3..].try_into().unwrap();
+        let _ = unsafe { ffi::qd_port_drops(self.port, nic.as_mut_ptr()) };
+        let now = [
+            self.tx_no_mbuf.load(Ordering::Relaxed),
+            self.tx_queue_full.load(Ordering::Relaxed),
+            self.rx_inbox_full.load(Ordering::Relaxed),
+            nic[0],
+            nic[1],
+            nic[2],
+        ];
+        if now == *last {
+            return;
+        }
+        *last = now;
+        let [
+            tx_no_mbuf,
+            tx_queue_full,
+            rx_inbox_full,
+            rx_missed,
+            rx_no_mbuf,
+            tx_errors,
+        ] = now;
+        tracing::warn!(
+            port = self.port,
+            tx_no_mbuf,
+            tx_queue_full,
+            rx_inbox_full,
+            rx_missed,
+            rx_no_mbuf,
+            tx_errors,
+            "DPDK drops since the port started"
+        );
+    }
+
     /// Sends one frame per entry of `lens`, which `fill` writes straight into the
-    /// NIC's buffers. Frames the pool or queue has no room for are dropped, like a
-    /// full socket buffer; quinn recovers them as loss.
+    /// NIC's buffers. Frames the pool or queue has no room for are dropped and
+    /// counted, like a full socket buffer; quinn recovers them as loss.
     fn transmit(&self, lens: &[u16], mut fill: impl FnMut(&mut [u8])) {
         assert!(lens.len() <= BURST);
         let mut mbufs = [ptr::null_mut::<c_void>(); BURST];
@@ -299,6 +368,7 @@ impl Device {
             )
         };
         if rc != 0 {
+            self.tx_no_mbuf.fetch_add(n.into(), Ordering::Relaxed);
             return;
         }
         for (i, &len) in lens.iter().enumerate() {
@@ -306,9 +376,14 @@ impl Device {
             fill(unsafe { slice::from_raw_parts_mut(data[i], len.into()) });
         }
         let queue = TX_QUEUE.with(|q| *q) % self.tx.len();
-        let _tx = self.tx[queue].lock().unwrap();
-        // shortcut: refused frames are dropped uncounted; count them if drops show in benches.
-        unsafe { ffi::qd_tx_send(self.port, queue as u16, mbufs.as_mut_ptr(), n) };
+        let sent = {
+            let _tx = self.tx[queue].lock().unwrap();
+            unsafe { ffi::qd_tx_send(self.port, queue as u16, mbufs.as_mut_ptr(), n) }
+        };
+        if sent < n {
+            self.tx_queue_full
+                .fetch_add((n - sent).into(), Ordering::Relaxed);
+        }
     }
 
     fn deliver(&self, frame: Frame<'_>, at: Option<u64>) {
@@ -325,6 +400,7 @@ impl Device {
         };
         let mut state = inbox.state.lock().unwrap();
         if state.queue.len() >= INBOX_LIMIT {
+            self.rx_inbox_full.fetch_add(1, Ordering::Relaxed);
             return;
         }
         // shortcut: one allocation per datagram; pool the buffers if it shows in profiles.

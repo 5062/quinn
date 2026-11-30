@@ -156,6 +156,18 @@ int qd_tx_alloc(uint16_t port, const uint16_t *lens, uint16_t n, struct rte_mbuf
     return 0;
 }
 
+// Writes the drops the NIC counts on `port` since it started: frames missed
+// because the RX ring was full, RX mbuf allocation failures, and TX errors.
+int qd_port_drops(uint16_t port, uint64_t out[3]) {
+    struct rte_eth_stats stats;
+    int rc = rte_eth_stats_get(port, &stats);
+    if (rc < 0) return rc;
+    out[0] = stats.imissed;
+    out[1] = stats.rx_nombuf;
+    out[2] = stats.oerrors;
+    return 0;
+}
+
 // Sends `n` mbufs from qd_tx_alloc on TX queue `queue`. Returns how many the
 // driver accepted; the rest are freed, as a full NIC queue drops them.
 // Callers serialize calls per queue: a DPDK TX queue is not thread safe.
