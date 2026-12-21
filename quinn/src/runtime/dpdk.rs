@@ -120,6 +120,8 @@ pub fn init(args: &[&str]) -> io::Result<()> {
 /// - `QUINN_DPDK_PORT`: the DPDK port ID, 0 by default.
 /// - `QUINN_DPDK_ADDR`: the IPv4 address this host answers on.
 /// - `QUINN_DPDK_GATEWAY_MAC`: where to send to a peer not heard from yet.
+/// - `QUINN_DPDK_TX_QUEUES`: transmit queues, instead of `tx_queues`, for threads outside
+///   the runtime that send too (`SendStream::write_chunks_now`).
 ///
 /// The socket takes `socket`'s UDP port and keeps `socket` open so the kernel
 /// does not hand that port to anyone else. The device that the first call starts
@@ -151,6 +153,12 @@ pub(super) fn from_env(
             let gateway = match std::env::var("QUINN_DPDK_GATEWAY_MAC") {
                 Ok(m) => Some(parse_mac(&m).ok_or_else(|| invalid("bad QUINN_DPDK_GATEWAY_MAC"))?),
                 Err(_) => None,
+            };
+            let tx_queues = match std::env::var("QUINN_DPDK_TX_QUEUES") {
+                Ok(q) => q
+                    .parse()
+                    .map_err(|_| invalid("QUINN_DPDK_TX_QUEUES is not a queue count"))?,
+                Err(_) => tx_queues,
             };
             device
                 .insert(Device::start(port, ip, gateway, tx_queues)?)

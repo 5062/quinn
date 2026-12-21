@@ -1190,3 +1190,46 @@ unsafe fn wake_by_ref_waker(data: *const ()) {
 unsafe fn drop_waker(data: *const ()) {
     drop(Arc::<WakeCounter>::from_raw(data as *const WakeCounter));
 }
+
+/// A thread outside the runtime writes and sends with `write_chunks_now`, as a fan-out thread
+/// would: the first transmission leaves from that thread, the driver sends what a payload
+/// larger than the congestion window leaves over, and the peer reads every byte in order.
+#[tokio::test]
+async fn write_chunks_now() {
+    let _guard = subscribe();
+    let endpoint = endpoint();
+    let (client, server) = tokio::join!(
+        endpoint
+            .connect(endpoint.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { endpoint.accept().await.unwrap().await }
+    );
+    let (client, server) = (client.unwrap(), server.unwrap());
+    let data = gen_data(1 << 20, 7);
+    let mut send = server.open_uni().await.unwrap();
+    let before = server.stats().udp_tx.datagrams;
+    let (sent, payload) = (server.clone(), Bytes::from(data.clone()));
+    let sender = std::thread::spawn(move || {
+        // A small chunk fits the congestion window, so it is on its way when the call returns
+        let mut first = [payload.slice(..1000), payload.slice(1000..4000)];
+        let written = send.write_chunks_now(&mut first).unwrap();
+        assert_eq!((written.bytes, written.chunks), (4000, 2));
+        let first = 4000;
+        assert!(sent.stats().udp_tx.datagrams >= before + 3);
+        let mut rest = payload.slice(first..);
+        while !rest.is_empty() {
+            let written = send.write_chunks_now(&mut [rest.clone()]).unwrap().bytes;
+            if written == 0 {
+                std::thread::sleep(Duration::from_millis(1)); // flow control
+            }
+            rest = rest.slice(written..);
+        }
+        send.finish().unwrap();
+    });
+    let mut recv = client.accept_uni().await.unwrap();
+    let received = recv.read_to_end(data.len()).await.unwrap();
+    sender.join().unwrap();
+    assert!(received == data, "the peer read what was written");
+    // Datagrams the call built but did not send would be found lost and resent
+    assert_eq!(server.stats().path.lost_packets, 0);
+}

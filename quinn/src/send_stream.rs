@@ -134,6 +134,35 @@ impl SendStream {
         Ok(())
     }
 
+    /// Write as much of `bufs` as flow control allows, as [`write_chunks`](Self::write_chunks)
+    /// does, and send its first transmission from the calling thread at once, without waiting
+    /// for the connection's driver
+    ///
+    /// Builds and seals the stream's unsent data with quinn-proto's `offload_build` and hands
+    /// the datagrams to the socket on this thread, so a thread outside the async runtime can
+    /// fan one payload out to many streams. Data the congestion window does not admit is left
+    /// to the driver, as after a write. Never waits: when flow control blocks the stream it
+    /// writes nothing and returns a zero [`Written`].
+    pub fn write_chunks_now(&mut self, bufs: &mut [Bytes]) -> Result<Written, WriteError> {
+        use proto::WriteError::*;
+        let mut conn = self.conn.state.lock("SendStream::write_chunks_now");
+        if self.is_0rtt {
+            conn.check_0rtt()
+                .map_err(|()| WriteError::ZeroRttRejected)?;
+        }
+        if let Some(ref x) = conn.error {
+            return Err(WriteError::ConnectionLost(x.clone()));
+        }
+        let written = match conn.inner.send_stream(self.stream).write_chunks(bufs) {
+            Ok(written) => written,
+            Err(Blocked) => Written::default(),
+            Err(Stopped(error_code)) => return Err(WriteError::Stopped(error_code)),
+            Err(ClosedStream) => return Err(WriteError::ClosedStream),
+        };
+        conn.send_now(self.stream);
+        Ok(written)
+    }
+
     fn execute_poll<F, R>(&mut self, cx: &mut Context, write_fn: F) -> Poll<Result<R, WriteError>>
     where
         F: FnOnce(&mut proto::SendStream) -> Result<R, proto::WriteError>,

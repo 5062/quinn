@@ -25,7 +25,7 @@ use crate::{
     recv_stream::RecvStream,
     runtime::{AsyncTimer, AsyncUdpSocket, Runtime, UdpPoller},
     send_stream::SendStream,
-    udp_transmit,
+    udp_ecn, udp_transmit,
 };
 use proto::{
     ConnectionError, ConnectionHandle, ConnectionStats, Dir, EndpointEvent, Side, StreamEvent,
@@ -1139,6 +1139,74 @@ impl State {
         }
 
         Ok(false)
+    }
+
+    /// Builds and sends stream `id`'s unsent data on the calling thread, as `drive_transmit`
+    /// would once the driver ran (`SendStream::write_chunks_now`)
+    ///
+    /// Holding the lock across the sends keeps these packets ahead of anything `poll_transmit`
+    /// gives afterwards, as `offload_build` requires, on this host at least: another thread's
+    /// transmit queue can still put a later packet on the wire first.
+    pub(crate) fn send_now(&mut self, id: StreamId) {
+        thread_local! {
+            static BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let now = self.runtime.now();
+        BUFFER.with_borrow_mut(|buf| {
+            buf.clear();
+            let datagrams = self.inner.offload_build(now, id, buf);
+            let trace = self.inner.take_quic_trace_pending();
+            let (max, ecn) = (
+                self.socket
+                    .max_transmit_segments()
+                    .min(MAX_TRANSMIT_SEGMENTS),
+                self.inner.offload_ecn().map(udp_ecn),
+            );
+            let (destination, src_ip) = (self.inner.remote_address(), self.inner.local_ip());
+            let socket = &self.socket;
+            let (ok, sent) =
+                udp::quic_trace_send(Some(self.inner.quic_trace_connection_id()), || {
+                    let mut ok = true;
+                    let mut rest = &datagrams[..];
+                    while let Some(first) = rest.first() {
+                        // A run of equal datagrams, the last of which may be shorter, goes as one
+                        // segmented transmit
+                        let (size, mut n) = (first.len(), 1);
+                        while n < rest.len().min(max)
+                            && rest[n - 1].len() == size
+                            && rest[n].len() <= size
+                        {
+                            n += 1;
+                        }
+                        // shortcut: a transmit the socket refuses, even with WouldBlock, is left to
+                        // loss recovery like a datagram lost on the wire; buffer and retry it if a
+                        // socket that blocks ever carries this path.
+                        ok &= socket
+                            .try_send(&udp::Transmit {
+                                destination,
+                                ecn,
+                                contents: &buf[first.start..rest[n - 1].end],
+                                segment_size: (n > 1).then_some(size),
+                                src_ip,
+                            })
+                            .is_ok();
+                        rest = &rest[n..];
+                    }
+                    ok
+                });
+            end_quic_trace_send(trace, sent, ok);
+        });
+        // The driver arms the loss-detection timer and sends what the congestion window left;
+        // waking it per call would cost the thread switch this path exists to avoid
+        let deadline = self.timer_deadline;
+        if self.inner.has_unsent(id)
+            || self
+                .inner
+                .poll_timeout()
+                .is_some_and(|t| deadline.is_none_or(|d| t < d))
+        {
+            self.wake();
+        }
     }
 
     fn forward_endpoint_events(&mut self) {

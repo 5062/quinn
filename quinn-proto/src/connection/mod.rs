@@ -752,6 +752,18 @@ impl Connection {
         self.offload_build_packets(now, id, buf, false)
     }
 
+    /// The ECN codepoint to send [`offload_build`](Self::offload_build)'s datagrams with, as
+    /// `poll_transmit` would mark them
+    pub fn offload_ecn(&self) -> Option<EcnCodepoint> {
+        self.path.sending_ecn.then_some(EcnCodepoint::Ect0)
+    }
+
+    /// Whether stream `id` has data not yet sent once, which
+    /// [`offload_build`](Self::offload_build) leaves when the congestion window fills
+    pub fn has_unsent(&self, id: StreamId) -> bool {
+        self.streams.has_unsent(id)
+    }
+
     fn offload_build_packets(
         &mut self,
         now: Instant,
