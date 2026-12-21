@@ -50,6 +50,8 @@ impl PacketBuilder {
         if space_id == SpaceId::Data {
             if sent_with_keys >= conn.key_phase_size {
                 debug!("routine key update due to phase exhaustion");
+                // Held packets are sealed under the key they were numbered for.
+                conn.seal_held(buffer);
                 conn.force_key_update();
             }
         } else {
@@ -317,13 +319,31 @@ impl PacketBuilder {
                 quic_trace::PacketOutcome::Success,
             );
         }
+        // shortcut: a held packet's `packet_encrypt` phase covers only its header; the
+        // transmit's packets are sealed together when `poll_transmit` returns.
+        let hold = conn.holding_seals
+            && self.space == SpaceId::Data
+            && space.crypto.is_some()
+            && packet_crypto.batches();
         let trace_encrypt = trace.phase(quic_trace::PacketPhase::PacketEncrypt);
         let packet_buf = &mut buffer[encode_start..];
-        self.partial_encode.finish(
-            packet_buf,
-            header_crypto,
-            Some((self.exact_number, packet_crypto)),
-        );
+        let header_len = self.partial_encode.header_len;
+        let held_pn_pos = match hold {
+            true => self.partial_encode.finish_header(packet_buf),
+            false => {
+                self.partial_encode.finish(
+                    packet_buf,
+                    header_crypto,
+                    Some((self.exact_number, packet_crypto)),
+                );
+                None
+            }
+        };
+        if let Some(pn_pos) = held_pn_pos {
+            conn.held_seals
+                .push((self.exact_number, encode_start..buffer.len(), header_len));
+            conn.held_pn_pos.push(pn_pos);
+        }
 
         trace_encrypt.finish(quic_trace::PacketOutcome::Success);
         // The packet's lifecycle ends when the send carrying it returns, so it waits in

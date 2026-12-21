@@ -11,6 +11,12 @@ fn main() {
     // the relays depend on upstream Quinn when built on their own, and Cargo
     // rejects a reference to a feature that upstream lacks, even an unused one.
     println!("cargo:rustc-check-cfg=cfg(quinn_dpdk)");
+    // quinn-proto's DOCA sealer; this crate only sizes and releases send buffers for it.
+    println!("cargo:rustc-check-cfg=cfg(quinn_doca)");
+    println!("cargo:rerun-if-env-changed=QUINN_BUILD_DOCA");
+    if std::env::var_os("QUINN_BUILD_DOCA").is_some_and(|v| v == "1") {
+        println!("cargo:rustc-cfg=quinn_doca");
+    }
     println!("cargo:rerun-if-env-changed=QUINN_BUILD_DPDK");
     if std::env::var_os("QUINN_BUILD_DPDK").is_some_and(|v| v == "1") {
         println!("cargo:rustc-cfg=quinn_dpdk");

@@ -68,6 +68,10 @@ getrandom = { workspace = true, features = ["wasm_js"] }
 rustls-pki-types = { workspace = true, features = ["web"] } # only added as dependency to enforce the `web` feature for this target
 web-time = { workspace = true }
 
+[build-dependencies]
+# Compiles the DOCA sealer when `QUINN_BUILD_DOCA` is set; see build.rs.
+cc = "1.2"
+
 [dev-dependencies]
 assert_matches = { workspace = true }
 hex-literal = { workspace = true  }

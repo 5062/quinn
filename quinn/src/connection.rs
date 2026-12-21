@@ -943,6 +943,10 @@ impl ConnectionRef {
                 io_poller: socket.clone().create_io_poller(),
                 socket,
                 runtime,
+                // The DOCA sealer registers this buffer once, so it must never reallocate.
+                #[cfg(all(quinn_doca, feature = "rustls-aws-lc-rs"))]
+                send_buffer: Vec::with_capacity(MAX_TRANSMIT_SEGMENTS * 2048),
+                #[cfg(not(all(quinn_doca, feature = "rustls-aws-lc-rs")))]
                 send_buffer: Vec::new(),
                 buffered_transmit: None,
             }),
@@ -1330,6 +1334,8 @@ impl State {
 
 impl Drop for State {
     fn drop(&mut self) {
+        #[cfg(all(quinn_doca, feature = "rustls-aws-lc-rs"))]
+        proto::crypto::doca::forget_buffer(self.send_buffer.as_ptr());
         if !self.inner.is_drained() {
             // Ensure the endpoint can tidy up
             let _ = self

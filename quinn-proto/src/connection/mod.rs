@@ -4,6 +4,7 @@ use std::{
     convert::TryFrom,
     fmt, io, mem,
     net::{IpAddr, SocketAddr},
+    ops::Range,
     sync::Arc,
 };
 
@@ -26,7 +27,7 @@ use crate::{
     frame::{self, Close, Datagram, FrameStruct, NewConnectionId, NewToken},
     packet::{
         FixedLengthConnectionIdParser, Header, InitialHeader, InitialPacket, LongType, Packet,
-        PacketNumber, PartialDecode, SpaceId,
+        PacketNumber, PartialDecode, SpaceId, protect_header,
     },
     range_set::ArrayRangeSet,
     shared::{
@@ -270,6 +271,14 @@ pub struct Connection {
     /// The traced packets built into the transmit being assembled, which wait in their
     /// `send_queue` phase until the send that carries the transmit returns
     quic_trace_pending: quic_trace::PendingSend,
+    /// Whether 1-RTT packets are held for [`Self::seal_held`], which `poll_transmit` sets while
+    /// it assembles a transmit
+    holding_seals: bool,
+    /// 1-RTT packets of the transmit being assembled, written but not yet encrypted or
+    /// header-protected, as [`crypto::PacketKey::encrypt_batch`] takes them
+    held_seals: Vec<(u64, Range<usize>, usize)>,
+    /// Each held packet's packet number position, for header protection
+    held_pn_pos: Vec<usize>,
 }
 
 impl Connection {
@@ -395,6 +404,9 @@ impl Connection {
             quic_trace_congestion_window_blocked: quic_trace::SendBlockedTrace::disabled(),
             quic_trace_pacing_blocked: quic_trace::SendBlockedTrace::disabled(),
             quic_trace_pending: quic_trace::PendingSend::new(),
+            holding_seals: false,
+            held_seals: Vec::new(),
+            held_pn_pos: Vec::new(),
         };
         this.streams
             .set_quic_trace(this.quic_trace.clone(), this.quic_trace_connection_id);
@@ -623,6 +635,44 @@ impl Connection {
     /// single Transmit using GSO. This must be at least 1.
     #[must_use]
     pub fn poll_transmit(
+        &mut self,
+        now: Instant,
+        max_datagrams: usize,
+        buf: &mut Vec<u8>,
+    ) -> Option<Transmit> {
+        // A key that seals faster in batches gets the whole transmit at once, as it returns.
+        self.holding_seals = true;
+        let transmit = self.poll_transmit_unsealed(now, max_datagrams, buf);
+        self.holding_seals = false;
+        match transmit {
+            Some(_) => self.seal_held(buf),
+            None => {
+                debug_assert!(self.held_seals.is_empty(), "held packets in no transmit");
+                self.held_seals.clear();
+                self.held_pn_pos.clear();
+            }
+        }
+        transmit
+    }
+
+    /// Encrypts and header-protects the 1-RTT packets held in `buf`
+    pub(super) fn seal_held(&mut self, buf: &mut Vec<u8>) {
+        if self.held_seals.is_empty() {
+            return;
+        }
+        let keys = self.spaces[SpaceId::Data]
+            .crypto
+            .as_ref()
+            .expect("held 1-RTT packets have 1-RTT keys");
+        keys.packet.local.encrypt_batch(buf, &self.held_seals);
+        for ((_, span, _), &pn_pos) in self.held_seals.iter().zip(&self.held_pn_pos) {
+            protect_header(&mut buf[span.clone()], pn_pos, &*keys.header.local);
+        }
+        self.held_seals.clear();
+        self.held_pn_pos.clear();
+    }
+
+    fn poll_transmit_unsealed(
         &mut self,
         now: Instant,
         max_datagrams: usize,

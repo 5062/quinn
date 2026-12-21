@@ -17,6 +17,9 @@ use crate::{
     transport_parameters::TransportParameters,
 };
 
+/// Packet sealing on the BlueField-3 AES-GCM engine
+#[cfg(all(quinn_doca, feature = "rustls-aws-lc-rs"))]
+pub mod doca;
 /// Cryptography interface based on *ring*
 #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 pub(crate) mod ring_like;
@@ -162,6 +165,18 @@ pub trait PacketKey: Send + Sync {
     /// Maximum number of incoming packets that may fail decryption before the connection must be
     /// abandoned
     fn integrity_limit(&self) -> u64;
+    /// Whether [`Self::encrypt_batch`] is cheaper than one [`Self::encrypt`] per packet, so a
+    /// transmit's packets are held until it is complete and then sealed together
+    fn batches(&self) -> bool {
+        false
+    }
+    /// Encrypt several packets of `buf`, each given as its number, its span of `buf` including
+    /// the tag's space, and its header length; the same as calling [`Self::encrypt`] on each
+    fn encrypt_batch(&self, buf: &mut Vec<u8>, packets: &[(u64, std::ops::Range<usize>, usize)]) {
+        for (number, span, header_len) in packets {
+            self.encrypt(*number, &mut buf[span.clone()], *header_len);
+        }
+    }
 }
 
 /// Keys used to protect packet headers

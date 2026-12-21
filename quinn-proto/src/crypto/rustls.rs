@@ -638,6 +638,25 @@ impl crypto::PacketKey for Box<dyn PacketKey> {
         (**self).tag_len()
     }
 
+    fn batches(&self) -> bool {
+        // Tests hold every 1-RTT transmit, so the suite covers the held path without DOCA.
+        #[cfg(all(quinn_doca, feature = "rustls-aws-lc-rs"))]
+        if crypto::doca::enabled() {
+            return true;
+        }
+        cfg!(test)
+    }
+
+    #[cfg(all(quinn_doca, feature = "rustls-aws-lc-rs"))]
+    fn encrypt_batch(&self, buf: &mut Vec<u8>, packets: &[(u64, std::ops::Range<usize>, usize)]) {
+        if crypto::doca::seal(&**self, buf, packets) {
+            return;
+        }
+        for (number, span, header_len) in packets {
+            crypto::PacketKey::encrypt(self, *number, &mut buf[span.clone()], *header_len);
+        }
+    }
+
     fn confidentiality_limit(&self) -> u64 {
         (**self).confidentiality_limit()
     }
