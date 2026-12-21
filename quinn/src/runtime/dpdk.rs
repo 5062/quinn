@@ -1,7 +1,8 @@
 //! A Quinn socket over a DPDK port, so an endpoint sends and receives without the
 //! kernel's UDP stack.
 //!
-//! Ethernet, IPv4, and UDP headers are built and parsed here. The socket answers
+//! Ethernet, IPv4, and UDP headers are built and parsed here; the NIC computes
+//! their checksums where its driver offers to. The socket answers
 //! ARP requests for its address and learns each peer's MAC address from the
 //! frames it receives, so a server needs no ARP table; a socket that sends first
 //! needs a gateway MAC. The port should be a NIC port dedicated to the bench:
@@ -56,13 +57,19 @@ mod ffi {
     extern "C" {
         pub(super) fn qd_init(argc: c_int, argv: *mut *mut c_char) -> c_int;
         pub(super) fn qd_pin_main_lcore() -> c_int;
-        pub(super) fn qd_port_start(port: u16, tx_queues: *mut u16, mac: *mut u8) -> c_int;
+        pub(super) fn qd_port_start(
+            port: u16,
+            tx_queues: *mut u16,
+            mac: *mut u8,
+            csum_offload: *mut u8,
+        ) -> c_int;
         pub(super) fn qd_ring_pair(a: *mut u16, b: *mut u16) -> c_int;
         pub(super) fn qd_rx(port: u16, buf: *mut u8, stride: u16, lens: *mut u16, max: u16) -> u16;
         pub(super) fn qd_tx_alloc(
             port: u16,
             lens: *const u16,
             n: u16,
+            csum_offload: c_int,
             mbufs: *mut *mut c_void,
             data: *mut *mut u8,
         ) -> c_int;
@@ -170,6 +177,8 @@ pub struct Device {
     mac: [u8; 6],
     ip: Ipv4Addr,
     gateway: Option<[u8; 6]>,
+    /// The NIC computes the IPv4 and UDP checksums of the datagrams sent.
+    checksum_offload: bool,
     /// One lock per transmit queue, since a DPDK transmit queue is not thread safe.
     tx: Box<[Mutex<()>]>,
     sockets: Mutex<HashMap<u16, Arc<Inbox>>>,
@@ -196,7 +205,8 @@ impl Device {
     /// runs for the rest of the process. Call [`init`] first.
     ///
     /// The port gets `tx_queues` transmit queues, or as many as its driver has
-    /// if fewer, so that many sending threads never wait on one another.
+    /// if fewer, so that many sending threads never wait on one another. The NIC
+    /// computes the IPv4 and UDP checksums if its driver offers to.
     pub fn start(
         port: u16,
         ip: Ipv4Addr,
@@ -205,12 +215,15 @@ impl Device {
     ) -> io::Result<Arc<Self>> {
         let mut mac = [0; 6];
         let mut queues = tx_queues;
-        check(unsafe { ffi::qd_port_start(port, &mut queues, mac.as_mut_ptr()) })?;
+        let mut offload = 0;
+        check(unsafe { ffi::qd_port_start(port, &mut queues, mac.as_mut_ptr(), &mut offload) })?;
+        let checksum_offload = offload != 0;
         let device = Arc::new(Self {
             port,
             mac,
             ip,
             gateway,
+            checksum_offload,
             tx: (0..queues).map(|_| Mutex::new(())).collect(),
             sockets: Mutex::new(HashMap::new()),
             neighbors: RwLock::new(HashMap::new()),
@@ -218,17 +231,27 @@ impl Device {
             tx_queue_full: AtomicU64::new(0),
             rx_inbox_full: AtomicU64::new(0),
         });
-        // Fewer queues than threads means threads wait on one another, so that
-        // case passes relay log filters that hide quinn's info messages.
+        // Fewer queues than threads means threads wait on one another, and
+        // software checksums cost CPU per frame, so those cases pass relay log
+        // filters that hide quinn's info messages.
+        let checksum = if checksum_offload { "nic" } else { "software" };
         if queues < tx_queues {
             tracing::warn!(
                 port,
                 tx_queues = queues,
                 requested = tx_queues,
+                checksum,
                 "DPDK port started with fewer TX queues than requested"
             );
+        } else if !checksum_offload {
+            tracing::warn!(
+                port,
+                tx_queues = queues,
+                checksum,
+                "DPDK port started without TX checksum offload"
+            );
         } else {
-            tracing::info!(port, tx_queues = queues, "DPDK port started");
+            tracing::info!(port, tx_queues = queues, checksum, "DPDK port started");
         }
         let polled = device.clone();
         thread::Builder::new()
@@ -306,7 +329,9 @@ impl Device {
                 } else if let Some((reply, asker, asker_mac)) = arp_reply(frame, self.mac, self.ip)
                 {
                     self.neighbors.write().unwrap().insert(asker, asker_mac);
-                    self.transmit(&[reply.len() as u16], |frame| frame.copy_from_slice(&reply));
+                    self.transmit(&[reply.len() as u16], false, |frame| {
+                        frame.copy_from_slice(&reply)
+                    });
                 }
             }
         }
@@ -351,9 +376,10 @@ impl Device {
     }
 
     /// Sends one frame per entry of `lens`, which `fill` writes straight into the
-    /// NIC's buffers. Frames the pool or queue has no room for are dropped and
+    /// NIC's buffers, asking the NIC for their checksums with `csum_offload` (see
+    /// [`write`]). Frames the pool or queue has no room for are dropped and
     /// counted, like a full socket buffer; quinn recovers them as loss.
-    fn transmit(&self, lens: &[u16], mut fill: impl FnMut(&mut [u8])) {
+    fn transmit(&self, lens: &[u16], csum_offload: bool, mut fill: impl FnMut(&mut [u8])) {
         assert!(lens.len() <= BURST);
         let mut mbufs = [ptr::null_mut::<c_void>(); BURST];
         let mut data = [ptr::null_mut::<u8>(); BURST];
@@ -363,6 +389,7 @@ impl Device {
                 self.port,
                 lens.as_ptr(),
                 n,
+                csum_offload.into(),
                 mbufs.as_mut_ptr(),
                 data.as_mut_ptr(),
             )
@@ -523,8 +550,9 @@ impl AsyncUdpSocket for DpdkSocket {
             ecn: transmit.ecn.map_or(0, |e| e as u8),
         };
         let mut payloads = payloads();
-        device.transmit(&lens[..segments], |frame| {
-            write(frame, &header, payloads.next().unwrap());
+        let offload = device.checksum_offload;
+        device.transmit(&lens[..segments], offload, |frame| {
+            write(frame, &header, payloads.next().unwrap(), offload);
         });
         Ok(())
     }
@@ -587,7 +615,9 @@ struct Header {
 }
 
 /// Writes an Ethernet, IPv4, and UDP frame carrying `payload`; returns its length.
-fn write(out: &mut [u8], h: &Header, payload: &[u8]) -> usize {
+/// With `csum_offload` the NIC computes the checksums, so the IPv4 checksum is
+/// left zero and the UDP field holds the pseudo-header sum, as DPDK expects.
+fn write(out: &mut [u8], h: &Header, payload: &[u8], csum_offload: bool) -> usize {
     out[0..6].copy_from_slice(&h.dst_mac);
     out[6..12].copy_from_slice(&h.src_mac);
     out[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
@@ -602,8 +632,10 @@ fn write(out: &mut [u8], h: &Header, payload: &[u8]) -> usize {
     ip[10..12].fill(0);
     ip[12..16].copy_from_slice(&h.src.ip().octets());
     ip[16..20].copy_from_slice(&h.dst.ip().octets());
-    let sum = checksum(ip);
-    ip[10..12].copy_from_slice(&sum.to_be_bytes());
+    if !csum_offload {
+        let sum = checksum(ip);
+        ip[10..12].copy_from_slice(&sum.to_be_bytes());
+    }
     let udp = &mut out[34..42];
     udp[0..2].copy_from_slice(&h.src.port().to_be_bytes());
     udp[2..4].copy_from_slice(&h.dst.port().to_be_bytes());
@@ -611,9 +643,14 @@ fn write(out: &mut [u8], h: &Header, payload: &[u8]) -> usize {
     udp[4..6].copy_from_slice(&udp_len.to_be_bytes());
     udp[6..8].fill(0);
     out[HEADERS..HEADERS + payload.len()].copy_from_slice(payload);
+    let pseudo = word_sum(&out[26..34]) + 17 + u64::from(udp_len);
+    if csum_offload {
+        // The pseudo-header sum, folded but not complemented.
+        out[40..42].copy_from_slice(&(!fold(pseudo)).to_be_bytes());
+        return HEADERS + payload.len();
+    }
     // Zero would be valid over IPv4, but Linux UDP GRO refuses such datagrams, so
     // receivers would take every segment separately.
-    let pseudo = word_sum(&out[26..34]) + 17 + u64::from(udp_len);
     let udp_sum = fold(pseudo + word_sum(&out[34..HEADERS + payload.len()]));
     // An all-zero result is sent as all ones, since zero means "no checksum".
     let udp_sum = if udp_sum == 0 { 0xffff } else { udp_sum };
@@ -722,7 +759,7 @@ mod tests {
             ecn: 0b10,
         };
         let mut out = [0u8; STRIDE];
-        let len = write(&mut out, &header, b"hello");
+        let len = write(&mut out, &header, b"hello", false);
         let frame = parse(&out[..len]).unwrap();
         assert_eq!(
             frame,
@@ -754,6 +791,34 @@ mod tests {
         assert!(parse(&out[..len - 1]).is_none());
         out[14 + 7] = 1;
         assert!(parse(&out[..len]).is_none());
+    }
+
+    #[test]
+    fn offloaded_checksums_match_software() {
+        let header = Header {
+            dst_mac: [1, 2, 3, 4, 5, 6],
+            src_mac: [7, 8, 9, 10, 11, 12],
+            src: "10.0.0.1:4433".parse().unwrap(),
+            dst: "192.168.200.7:65000".parse().unwrap(),
+            ecn: 0,
+        };
+        for payload in [&b"hello"[..], &[0xff; 1200], &[]] {
+            let mut software = [0u8; STRIDE];
+            let len = write(&mut software, &header, payload, false);
+            let mut nic = [0u8; STRIDE];
+            assert_eq!(write(&mut nic, &header, payload, true), len);
+            assert_eq!(&nic[24..26], &[0, 0], "IPv4 checksum must be left zero");
+            // The NIC sums the IPv4 header, and the UDP datagram from the
+            // pseudo-header sum in its checksum field, sending zero as all ones.
+            let ip_sum = checksum(&nic[14..34]);
+            nic[24..26].copy_from_slice(&ip_sum.to_be_bytes());
+            let udp_sum = match checksum(&nic[34..len]) {
+                0 => 0xffff,
+                sum => sum,
+            };
+            nic[40..42].copy_from_slice(&udp_sum.to_be_bytes());
+            assert_eq!(&nic[..len], &software[..len]);
+        }
     }
 
     #[test]
