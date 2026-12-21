@@ -382,6 +382,63 @@ fn export_keying_material() {
     assert_eq!(&client_buf[..], &server_buf[..]);
 }
 
+/// Packets handed to an outside sender that never reach the peer are found lost and resent
+/// by the ordinary send path.
+#[test]
+fn offloaded_stream_lost_is_retransmitted() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let msg = (0..3000).map(|i| i as u8).collect::<Vec<_>>();
+    assert_eq!(
+        pair.client_send(client_ch, s).write(&msg).unwrap(),
+        msg.len()
+    );
+    pair.client_send(client_ch, s).finish().unwrap();
+
+    let now = pair.time;
+    let conn = pair.client_conn_mut(client_ch);
+    let packets = conn.offload_stream(now, s, 1000, 40);
+    let offsets = packets
+        .iter()
+        .map(|p| p.offsets.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(offsets, [0..1000, 1000..2000, 2000..3000]);
+    let fins = packets.iter().map(|p| p.fin).collect::<Vec<_>>();
+    assert_eq!(fins, [false, false, true]);
+    assert!(packets.windows(2).all(|w| w[0].number < w[1].number));
+    // The data is spoken for: a second call has nothing to give
+    assert!(conn.offload_stream(now, s, 1000, 40).is_empty());
+    let sent_before = conn.stats().frame_tx.stream;
+
+    // Until the sender says they are out, nothing of the connection's own may pass them
+    let t = conn.streams().open(Dir::Uni).unwrap();
+    conn.send_stream(t).write(b"own").unwrap();
+    assert!(conn.poll_transmit(now, 1, &mut Vec::new()).is_none());
+    conn.offload_sent(now);
+    assert!(conn.poll_transmit(now, 1, &mut Vec::new()).is_some());
+
+    // Nobody sends those packets, so the peer sees none of them
+    pair.drive();
+
+    assert!(pair.client_conn_mut(client_ch).stats().frame_tx.stream > sent_before);
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(true).unwrap();
+    let mut got = Vec::new();
+    while let Some(chunk) = chunks.next(usize::MAX).unwrap() {
+        got.extend_from_slice(&chunk.bytes);
+    }
+    let _ = chunks.finalize();
+    assert_eq!(got, msg);
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::Stream(StreamEvent::Finished { id })) if id == s
+    );
+}
+
 #[test]
 fn finish_stream_simple() {
     let _guard = subscribe();

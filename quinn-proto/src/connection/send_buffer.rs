@@ -134,6 +134,15 @@ impl SendBuffer {
         (result, encode_length)
     }
 
+    /// Takes up to `max_len` bytes that were never transmitted, for a caller that puts them on
+    /// the wire itself. Queued retransmissions stay queued.
+    pub(super) fn poll_unsent(&mut self, max_len: usize) -> Range<u64> {
+        let end = self.offset.min(self.unsent.saturating_add(max_len as u64));
+        let range = self.unsent..end;
+        self.unsent = end;
+        range
+    }
+
     /// Returns data which is associated with a range
     ///
     /// This function can return a subset of the range, if the data is stored

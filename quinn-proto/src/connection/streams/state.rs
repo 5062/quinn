@@ -656,6 +656,11 @@ impl StreamsState {
                 continue;
             }
 
+            // `offload_frame` leaves a stream queued after taking the last of its data
+            if !stream.is_pending() {
+                continue;
+            }
+
             // Now that we know the `StreamId`, we can better account for how many bytes
             // are required to encode it.
             let max_buf_size = max_buf_size - buf.len() - 1 - VarInt::size(id.into());
@@ -702,6 +707,35 @@ impl StreamsState {
         }
 
         stream_frames
+    }
+
+    /// Takes up to `max_len` never-sent bytes of stream `id` out of the send path, as one
+    /// STREAM frame that the caller must record as sent. Retransmissions and a FIN without
+    /// data stay with `write_stream_frames`.
+    pub(crate) fn offload_frame(
+        &mut self,
+        id: StreamId,
+        max_len: usize,
+    ) -> Option<frame::StreamMeta> {
+        let stream = self.send.get_mut(&id)?.as_mut()?;
+        if stream.is_reset() {
+            return None;
+        }
+        let offsets = stream.pending.poll_unsent(max_len);
+        if offsets.is_empty() {
+            return None;
+        }
+        let fin = offsets.end == stream.pending.offset()
+            && matches!(stream.state, SendState::DataSent { .. });
+        if fin {
+            stream.fin_pending = false;
+        }
+        Some(frame::StreamMeta {
+            id,
+            offsets,
+            fin,
+            retransmission: false,
+        })
     }
 
     /// Notify the application that new streams were opened or a stream became readable.

@@ -213,6 +213,9 @@ pub struct Connection {
     error: Option<ConnectionError>,
     /// Identifies Data-space packet numbers to skip. Not used in earlier spaces.
     packet_number_filter: PacketNumberFilter,
+    /// First and last number of the packets [`Self::offload_stream`] gave out that
+    /// [`Self::offload_sent`] has not been called for
+    offload_out: Option<(u64, u64)>,
 
     //
     // Queued non-retransmittable 1-RTT data
@@ -352,6 +355,7 @@ impl Connection {
             timers: TimerTable::default(),
             authentication_failures: 0,
             error: None,
+            offload_out: None,
             #[cfg(test)]
             packet_number_filter: match config.deterministic_packet_numbers {
                 false => PacketNumberFilter::new(&mut rng),
@@ -612,6 +616,113 @@ impl Connection {
         }
     }
 
+    /// Hands the first transmission of stream `id`'s unsent data to a sender outside this
+    /// connection, such as a NIC that builds and seals the packets itself
+    ///
+    /// Each returned packet has a packet number of its own and one STREAM frame of at most
+    /// `max_data` bytes, and is recorded as sent at `now` with `overhead` bytes around the
+    /// data. The caller must put exactly these packets on the wire, under this connection's
+    /// 1-RTT keys, and then call [`offload_sent`](Self::offload_sent): until it does,
+    /// [`poll_transmit`](Self::poll_transmit) gives nothing. A packet of this connection's
+    /// own has a later number than these, and one that reaches the peer before them makes
+    /// its acknowledgement call them lost. Acknowledgement, loss detection and
+    /// retransmission then run as for any other packet: `poll_transmit` resends what is lost.
+    ///
+    /// Stops at the congestion window, so it can return fewer packets than the stream has
+    /// data for; what is left stays with `poll_transmit`. Returns nothing before the
+    /// handshake completes.
+    ///
+    /// The keys change during a connection: this stack updates them once in its first 1000
+    /// packets, and the peer may at any time. Each packet says which key phase it belongs to.
+    ///
+    /// shortcut: these packets are not paced and not seen by `quic_trace`, and the caller has
+    /// to derive a new phase's keys itself. Fix the first two before offloading on a path
+    /// shared with paced traffic; hand over the keys when the crypto layer feeds the sender.
+    pub fn offload_stream(
+        &mut self,
+        now: Instant,
+        id: StreamId,
+        max_data: usize,
+        overhead: usize,
+    ) -> Vec<OffloadedPacket> {
+        let mut packets = Vec::new();
+        if !self.state.is_established() || self.spaces[SpaceId::Data].crypto.is_none() {
+            return packets;
+        }
+        // The bound `poll_transmit` applies before it starts a full datagram
+        while self.path.in_flight.bytes + ((max_data + overhead) as u64)
+            < self.path.congestion.window()
+        {
+            let Some(meta) = self.streams.offload_frame(id, max_data) else {
+                break;
+            };
+            let size = ((meta.offsets.end - meta.offsets.start) as usize + overhead)
+                .min(u16::MAX as usize) as u16;
+            let number = self
+                .packet_number_filter
+                .allocate(&mut self.rng, &mut self.spaces[SpaceId::Data]);
+            packets.push(OffloadedPacket {
+                number,
+                offsets: meta.offsets.clone(),
+                fin: meta.fin,
+                key_phase: self.key_phase,
+            });
+            let mut stream_frames = StreamMetaVec::new();
+            stream_frames.push(meta);
+            let packet = SentPacket {
+                path_generation: self.path.generation(),
+                largest_acked: None,
+                time_sent: now,
+                size,
+                ack_eliciting: true,
+                retransmits: ThinRetransmits::default(),
+                stream_frames,
+            };
+            self.path
+                .sent(number, packet, &mut self.spaces[SpaceId::Data]);
+            self.path.congestion.on_sent(now, size.into(), number);
+            self.path.pacing.on_transmit(size);
+            self.stats.path.sent_packets += 1;
+            self.stats.frame_tx.stream += 1;
+            self.stats.udp_tx.on_sent(1, size.into());
+        }
+        if !packets.is_empty() {
+            // As `PacketBuilder::finish_and_track` does after an ack-eliciting packet
+            self.reset_keep_alive(now);
+            self.spaces[SpaceId::Data].time_of_last_ack_eliciting_packet = Some(now);
+            if self.permit_idle_reset {
+                self.reset_idle_timeout(now, SpaceId::Data);
+            }
+            self.permit_idle_reset = false;
+            self.set_loss_detection_timer(now);
+            let (first, last) = (packets[0].number, packets[packets.len() - 1].number);
+            self.offload_out = Some((self.offload_out.map_or(first, |(first, _)| first), last));
+        }
+        packets
+    }
+
+    /// The packets [`offload_stream`](Self::offload_stream) gave out have left:
+    /// [`poll_transmit`](Self::poll_transmit) sends again, and those not yet acknowledged
+    /// count as sent at `now`, so that one the network delivers late is not called lost for
+    /// the time it waited in the sender
+    ///
+    /// shortcut: everything waits, a close too, and for as long as the sender takes. Let
+    /// through what must not wait, and give up on a sender after a time, when one can stall.
+    /// shortcut: a packet acknowledged before this call was measured from `offload_stream`'s
+    /// `now`, so the round trip includes its wait in the sender. Take no sample from those,
+    /// and keep them out of loss detection until this call, when the sender's queue is long.
+    pub fn offload_sent(&mut self, now: Instant) {
+        let Some((first, last)) = self.offload_out.take() else {
+            return;
+        };
+        let space = &mut self.spaces[SpaceId::Data];
+        for (_, packet) in space.sent_packets.range_mut(first..=last) {
+            packet.time_sent = now;
+        }
+        space.time_of_last_ack_eliciting_packet = Some(now);
+        self.set_loss_detection_timer(now);
+    }
+
     /// Returns packets to transmit
     ///
     /// Connections should be polled for transmit after:
@@ -631,6 +742,9 @@ impl Connection {
         assert!(max_datagrams != 0);
         // Packets of an earlier transmit nobody took were never handed to a send.
         drop(mem::take(&mut self.quic_trace_pending));
+        if self.offload_out.is_some() {
+            return None;
+        }
         let max_datagrams = match self.config.enable_segmentation_offload {
             false => 1,
             true => max_datagrams,
@@ -4427,6 +4541,19 @@ const MAX_HANDSHAKE_OR_0RTT_HEADER_SIZE: usize =
 ///
 /// Chosen arbitrarily, intended to be large enough to prevent spurious connection loss.
 const KEY_UPDATE_MARGIN: u64 = 10_000;
+
+/// A packet [`Connection::offload_stream`] recorded as sent: one STREAM frame of the stream
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OffloadedPacket {
+    /// Its packet number, in the application data space
+    pub number: u64,
+    /// The stream bytes it carries
+    pub offsets: std::ops::Range<u64>,
+    /// Whether its frame ends the stream
+    pub fin: bool,
+    /// The key phase bit of its header: it must be sealed under the keys current at the call
+    pub key_phase: bool,
+}
 
 #[derive(Default)]
 struct SentFrames {
