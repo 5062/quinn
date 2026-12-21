@@ -14,6 +14,8 @@
 #include <rte_errno.h>
 #include <rte_eth_ring.h>
 #include <rte_ethdev.h>
+#include <rte_ether.h>
+#include <rte_ip.h>
 #include <rte_lcore.h>
 #include <rte_mbuf.h>
 #include <rte_ring.h>
@@ -46,9 +48,14 @@ int qd_pin_main_lcore(void) {
     return -pthread_setaffinity_np(pthread_self(), sizeof(cpus), &cpus);
 }
 
+#define QD_TX_CKSUM (RTE_ETH_TX_OFFLOAD_IPV4_CKSUM | RTE_ETH_TX_OFFLOAD_UDP_CKSUM)
+
 // Configures one RX queue and up to `*tx_queues` TX queues on `port` (fewer if
 // the driver has fewer), starts it, and writes back the TX queue count and MAC.
-int qd_port_start(uint16_t port, uint16_t *tx_queues, uint8_t mac_out[6]) {
+// Requests IPv4 and UDP checksum offload when the driver offers both, and writes
+// whether it did to `*csum_offload`.
+int qd_port_start(uint16_t port, uint16_t *tx_queues, uint8_t mac_out[6],
+                  uint8_t *csum_offload) {
     if (port >= QD_MAX_PORTS || !rte_eth_dev_is_valid_port(port)) {
         return -ENODEV;
     }
@@ -70,6 +77,8 @@ int qd_port_start(uint16_t port, uint16_t *tx_queues, uint8_t mac_out[6]) {
     }
     struct rte_eth_conf conf;
     memset(&conf, 0, sizeof(conf));
+    if ((info.tx_offload_capa & QD_TX_CKSUM) == QD_TX_CKSUM) conf.txmode.offloads = QD_TX_CKSUM;
+    *csum_offload = conf.txmode.offloads != 0;
     rc = rte_eth_dev_configure(port, 1, queues, &conf);
     if (rc < 0) return rc;
     int socket = rte_eth_dev_socket_id(port);
@@ -139,10 +148,13 @@ uint16_t qd_rx(uint16_t port, uint8_t *buf, uint16_t stride, uint16_t *lens, uin
 }
 
 // Allocates `n` mbufs of `lens[i]` bytes for the caller to fill, writing each
-// mbuf to `mbufs` and its data to `data`. Returns 0, or a negative errno with
-// nothing allocated (-ENOBUFS when the pool is short).
-int qd_tx_alloc(uint16_t port, const uint16_t *lens, uint16_t n, struct rte_mbuf **mbufs,
-                uint8_t **data) {
+// mbuf to `mbufs` and its data to `data`. With `csum_offload`, each mbuf asks the
+// NIC for its IPv4 and UDP checksums, so the caller must fill an IPv4 UDP frame
+// with a zero IPv4 checksum and the pseudo-header sum in the UDP checksum field.
+// Returns 0, or a negative errno with nothing allocated (-ENOBUFS when the pool
+// is short).
+int qd_tx_alloc(uint16_t port, const uint16_t *lens, uint16_t n, int csum_offload,
+                struct rte_mbuf **mbufs, uint8_t **data) {
     if (n > QD_BURST) return -EINVAL;
     if (n == 0) return 0;
     if (rte_pktmbuf_alloc_bulk(pools[port], mbufs, n) != 0) return -ENOBUFS;
@@ -151,6 +163,12 @@ int qd_tx_alloc(uint16_t port, const uint16_t *lens, uint16_t n, struct rte_mbuf
         if (data[i] == NULL) {
             rte_pktmbuf_free_bulk(mbufs, n);
             return -EMSGSIZE;
+        }
+        if (csum_offload) {
+            mbufs[i]->ol_flags |=
+                RTE_MBUF_F_TX_IPV4 | RTE_MBUF_F_TX_IP_CKSUM | RTE_MBUF_F_TX_UDP_CKSUM;
+            mbufs[i]->l2_len = sizeof(struct rte_ether_hdr);
+            mbufs[i]->l3_len = sizeof(struct rte_ipv4_hdr);
         }
     }
     return 0;
