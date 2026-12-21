@@ -383,8 +383,9 @@ fn export_keying_material() {
 }
 
 /// The sizes of the datagrams `offload_build` writes for a stream, with the one at `withhold`
-/// never sent, and the path's MTU when it wrote them
-fn offload_build_delivery(withhold: Option<usize>) -> (Vec<usize>, usize) {
+/// never sent, and the path's MTU when it wrote them. With `unsealed`, `offload_build_unsealed`
+/// writes them and the test seals them, as an engine would.
+fn offload_build_delivery(withhold: Option<usize>, unsealed: bool) -> (Vec<usize>, usize) {
     let _guard = subscribe();
     let mut pair = Pair::default();
     let (client_ch, server_ch) = pair.connect();
@@ -397,9 +398,19 @@ fn offload_build_delivery(withhold: Option<usize>) -> (Vec<usize>, usize) {
     let now = pair.time;
     let conn = pair.client_conn_mut(client_ch);
     let sent_before = conn.stats().frame_tx.stream;
+    let lost_before = conn.stats().path.lost_packets;
     let mtu = usize::from(conn.stats().path.current_mtu);
     let mut buf = Vec::new();
-    let datagrams = conn.offload_build(now, s, &mut buf);
+    let datagrams = match unsealed {
+        false => conn.offload_build(now, s, &mut buf),
+        true => {
+            let packets = conn.offload_build_unsealed(now, s, &mut buf);
+            for packet in &packets {
+                conn.seal_unsealed(packet, &mut buf);
+            }
+            packets.into_iter().map(|p| p.datagram).collect()
+        }
+    };
     assert_eq!(
         conn.stats().frame_tx.stream - sent_before,
         datagrams.len() as u64
@@ -415,6 +426,15 @@ fn offload_build_delivery(withhold: Option<usize>) -> (Vec<usize>, usize) {
         }
     }
     pair.drive();
+
+    // Only a withheld packet is lost and resent: the peer opened every one it was given
+    let stats = pair.client_conn_mut(client_ch).stats();
+    let resent = stats.frame_tx.stream - sent_before - datagrams.len() as u64;
+    let lost = stats.path.lost_packets - lost_before;
+    assert_eq!(
+        (lost, resent > 0),
+        (withhold.is_some() as u64, withhold.is_some())
+    );
 
     assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
     let mut recv = pair.server_recv(server_ch, s);
@@ -432,21 +452,25 @@ fn offload_build_delivery(withhold: Option<usize>) -> (Vec<usize>, usize) {
     (datagrams.iter().map(|r| r.len()).collect(), mtu)
 }
 
-/// Packets `offload_build` seals itself are full-sized, and the peer opens and reads them.
+/// Packets `offload_build` seals itself, or that its caller seals after
+/// `offload_build_unsealed`, are full-sized, and the peer opens and reads them.
 #[test]
 fn offload_build_delivers() {
-    let (sizes, mtu) = offload_build_delivery(None);
-    assert!(sizes.len() > 1);
-    let (last, full) = sizes.split_last().unwrap();
-    assert!(full.iter().all(|&size| size == mtu), "{sizes:?}");
-    assert!(*last <= mtu);
+    for unsealed in [false, true] {
+        let (sizes, mtu) = offload_build_delivery(None, unsealed);
+        assert!(sizes.len() > 1);
+        let (last, full) = sizes.split_last().unwrap();
+        assert!(full.iter().all(|&size| size == mtu), "{sizes:?}");
+        assert!(*last <= mtu);
+    }
 }
 
 /// A packet `offload_build` built that never reaches the peer is found lost and resent by
 /// the ordinary send path.
 #[test]
 fn offload_build_lost_is_retransmitted() {
-    offload_build_delivery(Some(1));
+    offload_build_delivery(Some(1), false);
+    offload_build_delivery(Some(1), true);
 }
 
 /// Packets handed to an outside sender that never reach the peer are found lost and resent

@@ -24,6 +24,8 @@ pub(super) struct PacketBuilder {
     /// frames
     pub(super) max_size: usize,
     pub(super) tag_len: usize,
+    /// Whether `finish` seals and header-protects the packet, or leaves both to the caller
+    pub(super) seal: bool,
     pub(super) _span: tracing::span::EnteredSpan,
     trace: quic_trace::PacketTrace,
     trace_encode: quic_trace::PacketPhaseTrace,
@@ -198,6 +200,7 @@ impl PacketBuilder {
             min_size,
             max_size,
             tag_len,
+            seal: true,
             ack_eliciting,
             _span: span,
             trace,
@@ -317,15 +320,16 @@ impl PacketBuilder {
                 quic_trace::PacketOutcome::Success,
             );
         }
-        let trace_encrypt = trace.phase(quic_trace::PacketPhase::PacketEncrypt);
-        let packet_buf = &mut buffer[encode_start..];
-        self.partial_encode.finish(
-            packet_buf,
-            header_crypto,
-            Some((self.exact_number, packet_crypto)),
-        );
-
-        trace_encrypt.finish(quic_trace::PacketOutcome::Success);
+        if self.seal {
+            let trace_encrypt = trace.phase(quic_trace::PacketPhase::PacketEncrypt);
+            let packet_buf = &mut buffer[encode_start..];
+            self.partial_encode.finish(
+                packet_buf,
+                header_crypto,
+                Some((self.exact_number, packet_crypto)),
+            );
+            trace_encrypt.finish(quic_trace::PacketOutcome::Success);
+        }
         // The packet's lifecycle ends when the send carrying it returns, so it waits in
         // `send_queue` with the rest of the transmit until the caller learns the outcome.
         conn.quic_trace_pending.push(trace);

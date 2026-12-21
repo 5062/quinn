@@ -727,12 +727,44 @@ impl Connection {
         id: StreamId,
         buf: &mut Vec<u8>,
     ) -> Vec<std::ops::Range<usize>> {
-        let mut datagrams = Vec::new();
+        self.offload_build_packets(now, id, buf, true)
+            .into_iter()
+            .map(|p| p.datagram)
+            .collect()
+    }
+
+    /// As [`offload_build`](Self::offload_build), but stops before packet and header
+    /// protection, so that the caller can seal the packets elsewhere, such as on a crypto engine
+    ///
+    /// Each datagram ends in room for the AEAD tag. The caller must seal its payload under the
+    /// 1-RTT key of the packet's key phase, with the header as associated data and the nonce
+    /// from the packet number (RFC 9001 5.3), then apply header protection (RFC 9001 5.4,
+    /// the packet number's length is in the first byte's low two bits), then send them all as
+    /// `offload_build` says. quinn-proto never hands out its keys: the caller derives them
+    /// from the TLS traffic secret, and the next phase's when the key phase flips, which
+    /// happens here when this stack updates the keys and after the peer has.
+    pub fn offload_build_unsealed(
+        &mut self,
+        now: Instant,
+        id: StreamId,
+        buf: &mut Vec<u8>,
+    ) -> Vec<UnsealedPacket> {
+        self.offload_build_packets(now, id, buf, false)
+    }
+
+    fn offload_build_packets(
+        &mut self,
+        now: Instant,
+        id: StreamId,
+        buf: &mut Vec<u8>,
+        seal: bool,
+    ) -> Vec<UnsealedPacket> {
+        let mut packets = Vec::new();
         if !self.state.is_established()
             || self.spaces[SpaceId::Data].crypto.is_none()
             || self.offload_out.is_some()
         {
-            return datagrams;
+            return packets;
         }
         drop(mem::take(&mut self.quic_trace_pending));
         let mtu = usize::from(self.path.current_mtu());
@@ -741,7 +773,7 @@ impl Connection {
             && self.streams.has_unsent(id)
         {
             let start = buf.len();
-            let Some(builder) = PacketBuilder::new(
+            let Some(mut builder) = PacketBuilder::new(
                 now,
                 SpaceId::Data,
                 self.rem_cids.active(),
@@ -753,6 +785,10 @@ impl Connection {
             ) else {
                 break;
             };
+            builder.seal = seal;
+            // Read after `PacketBuilder::new`, which can start a key update
+            let key_phase = self.key_phase;
+            let header_len = builder.partial_encode.header_len;
             let meta = self
                 .streams
                 .write_offload_frame(id, buf, builder.max_size)
@@ -766,9 +802,32 @@ impl Connection {
             self.path.congestion.on_sent(now, size as u64, number);
             self.path.total_sent = self.path.total_sent.saturating_add(size as u64);
             self.stats.udp_tx.on_sent(1, size);
-            datagrams.push(start..buf.len());
+            packets.push(UnsealedPacket {
+                datagram: start..buf.len(),
+                header_len,
+                number,
+                key_phase,
+            });
         }
-        datagrams
+        packets
+    }
+
+    /// Seals and header-protects `packet` in `buf` with this connection's current 1-RTT keys,
+    /// as a caller of [`offload_build_unsealed`](Self::offload_build_unsealed) would with its own
+    #[cfg(test)]
+    pub(crate) fn seal_unsealed(&self, packet: &UnsealedPacket, buf: &mut [u8]) {
+        assert_eq!(packet.key_phase, self.key_phase);
+        let crypto = self.spaces[SpaceId::Data].crypto.as_ref().unwrap();
+        let datagram = &mut buf[packet.datagram.clone()];
+        let pn_len = usize::from(datagram[0] & 0b11) + 1;
+        crypto
+            .packet
+            .local
+            .encrypt(packet.number, datagram, packet.header_len);
+        crypto
+            .header
+            .local
+            .encrypt(packet.header_len - pn_len, datagram);
     }
 
     /// The packets [`offload_stream`](Self::offload_stream) gave out have left:
@@ -4622,6 +4681,20 @@ pub struct OffloadedPacket {
     /// Whether its frame ends the stream
     pub fin: bool,
     /// The key phase bit of its header: it must be sealed under the keys current at the call
+    pub key_phase: bool,
+}
+
+/// A packet [`Connection::offload_build_unsealed`] built and recorded as sent, for the caller to
+/// seal and header-protect
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsealedPacket {
+    /// Where its datagram is in the buffer, room for the AEAD tag included
+    pub datagram: std::ops::Range<usize>,
+    /// Its header's length, packet number included: the associated data
+    pub header_len: usize,
+    /// Its packet number, in the application data space, for the nonce
+    pub number: u64,
+    /// The key phase bit of its header: it must be sealed under that phase's 1-RTT key
     pub key_phase: bool,
 }
 
