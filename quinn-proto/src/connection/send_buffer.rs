@@ -114,7 +114,14 @@ impl SendBuffer {
             return (range.start..end, encode_length);
         }
 
-        // Transmit new data
+        self.poll_new(max_len)
+    }
+
+    /// Takes never-sent data for a STREAM frame as [`poll_transmit`](Self::poll_transmit) does,
+    /// leaving queued retransmissions queued
+    pub(super) fn poll_new(&mut self, mut max_len: usize) -> (Range<u64>, bool) {
+        debug_assert!(max_len >= 8 + 8);
+        let mut encode_length = false;
 
         // When the offset is known, we know how many bytes are required to encode it.
         // Offset 0 requires no space

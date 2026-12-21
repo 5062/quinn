@@ -738,6 +738,50 @@ impl StreamsState {
         })
     }
 
+    /// Whether stream `id` has never-sent data for [`write_offload_frame`](Self::write_offload_frame)
+    pub(crate) fn has_unsent(&self, id: StreamId) -> bool {
+        self.send
+            .get(&id)
+            .and_then(|s| s.as_ref())
+            .is_some_and(|s| !s.is_reset() && s.pending.has_unsent_data())
+    }
+
+    /// Writes one STREAM frame of stream `id`'s never-sent data into `buf`, sized for a packet
+    /// ending at `max_buf_size` as [`write_stream_frames`](Self::write_stream_frames) sizes it.
+    /// Returns `None`, writing nothing, when the stream has no such data.
+    pub(crate) fn write_offload_frame(
+        &mut self,
+        id: StreamId,
+        buf: &mut Vec<u8>,
+        max_buf_size: usize,
+    ) -> Option<frame::StreamMeta> {
+        if buf.len() + frame::Stream::SIZE_BOUND >= max_buf_size || !self.has_unsent(id) {
+            return None;
+        }
+        let stream = self.send.get_mut(&id)?.as_mut()?;
+        let max_buf_size = max_buf_size - buf.len() - 1 - VarInt::size(id.into());
+        let (offsets, encode_length) = stream.pending.poll_new(max_buf_size);
+        let fin = offsets.end == stream.pending.offset()
+            && matches!(stream.state, SendState::DataSent { .. });
+        if fin {
+            stream.fin_pending = false;
+        }
+        let meta = frame::StreamMeta {
+            id,
+            offsets,
+            fin,
+            retransmission: false,
+        };
+        meta.encode(encode_length, buf);
+        let mut offsets = meta.offsets.clone();
+        while offsets.start != offsets.end {
+            let data = stream.pending.get(offsets.clone());
+            offsets.start += data.len() as u64;
+            buf.put_slice(data);
+        }
+        Some(meta)
+    }
+
     /// Notify the application that new streams were opened or a stream became readable.
     fn on_stream_frame(&mut self, notify_readable: bool, stream: StreamId) {
         if stream.initiator() == self.side {

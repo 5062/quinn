@@ -382,6 +382,73 @@ fn export_keying_material() {
     assert_eq!(&client_buf[..], &server_buf[..]);
 }
 
+/// The sizes of the datagrams `offload_build` writes for a stream, with the one at `withhold`
+/// never sent, and the path's MTU when it wrote them
+fn offload_build_delivery(withhold: Option<usize>) -> (Vec<usize>, usize) {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let msg = (0..5000).map(|i| i as u8).collect::<Vec<_>>();
+    pair.client_send(client_ch, s).write(&msg).unwrap();
+    pair.client_send(client_ch, s).finish().unwrap();
+
+    let now = pair.time;
+    let conn = pair.client_conn_mut(client_ch);
+    let sent_before = conn.stats().frame_tx.stream;
+    let mtu = usize::from(conn.stats().path.current_mtu);
+    let mut buf = Vec::new();
+    let datagrams = conn.offload_build(now, s, &mut buf);
+    assert_eq!(
+        conn.stats().frame_tx.stream - sent_before,
+        datagrams.len() as u64
+    );
+    // The data is spoken for: a second call has nothing to build
+    assert!(conn.offload_build(now, s, &mut Vec::new()).is_empty());
+    for (i, range) in datagrams.iter().enumerate() {
+        if Some(i) != withhold {
+            let at = pair.time + pair.latency;
+            pair.server
+                .inbound
+                .push_back((at, None, buf[range.clone()].into()));
+        }
+    }
+    pair.drive();
+
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(true).unwrap();
+    let mut got = Vec::new();
+    while let Some(chunk) = chunks.next(usize::MAX).unwrap() {
+        got.extend_from_slice(&chunk.bytes);
+    }
+    let _ = chunks.finalize();
+    assert_eq!(got, msg);
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::Stream(StreamEvent::Finished { id })) if id == s
+    );
+    (datagrams.iter().map(|r| r.len()).collect(), mtu)
+}
+
+/// Packets `offload_build` seals itself are full-sized, and the peer opens and reads them.
+#[test]
+fn offload_build_delivers() {
+    let (sizes, mtu) = offload_build_delivery(None);
+    assert!(sizes.len() > 1);
+    let (last, full) = sizes.split_last().unwrap();
+    assert!(full.iter().all(|&size| size == mtu), "{sizes:?}");
+    assert!(*last <= mtu);
+}
+
+/// A packet `offload_build` built that never reaches the peer is found lost and resent by
+/// the ordinary send path.
+#[test]
+fn offload_build_lost_is_retransmitted() {
+    offload_build_delivery(Some(1));
+}
+
 /// Packets handed to an outside sender that never reach the peer are found lost and resent
 /// by the ordinary send path.
 #[test]

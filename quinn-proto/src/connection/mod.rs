@@ -701,6 +701,76 @@ impl Connection {
         packets
     }
 
+    /// Builds and seals the first transmission of stream `id`'s unsent data, appending the
+    /// datagrams to `buf` and returning where each one is in it
+    ///
+    /// Each datagram holds one 1-RTT packet with one STREAM frame, written, sealed and
+    /// header-protected as [`poll_transmit`](Self::poll_transmit) writes it, under this
+    /// connection's current keys, and recorded as sent at `now`. The caller must send them all
+    /// to the path's remote address, before anything `poll_transmit` gives afterwards: a
+    /// packet with a later number that reaches the peer first makes its acknowledgement call
+    /// them lost. Acknowledgement, loss detection and retransmission then run as for any other
+    /// packet: `poll_transmit` resends what is lost. Unlike
+    /// [`offload_stream`](Self::offload_stream), nothing waits for the caller.
+    ///
+    /// Stops at the congestion window, so it can build fewer packets than the stream has data
+    /// for; what is left stays with `poll_transmit`. Builds nothing before the handshake
+    /// completes, or while packets [`offload_stream`](Self::offload_stream) gave out wait for
+    /// [`offload_sent`](Self::offload_sent). The packets' traces wait in
+    /// [`take_quic_trace_pending`](Self::take_quic_trace_pending) as `poll_transmit`'s do.
+    ///
+    /// shortcut: these packets are not paced and carry no ACK frame. Pace them before
+    /// offloading on a path shared with paced traffic.
+    pub fn offload_build(
+        &mut self,
+        now: Instant,
+        id: StreamId,
+        buf: &mut Vec<u8>,
+    ) -> Vec<std::ops::Range<usize>> {
+        let mut datagrams = Vec::new();
+        if !self.state.is_established()
+            || self.spaces[SpaceId::Data].crypto.is_none()
+            || self.offload_out.is_some()
+        {
+            return datagrams;
+        }
+        drop(mem::take(&mut self.quic_trace_pending));
+        let mtu = usize::from(self.path.current_mtu());
+        // The bound `poll_transmit` applies before it starts a full datagram
+        while self.path.in_flight.bytes + (mtu as u64) < self.path.congestion.window()
+            && self.streams.has_unsent(id)
+        {
+            let start = buf.len();
+            let Some(builder) = PacketBuilder::new(
+                now,
+                SpaceId::Data,
+                self.rem_cids.active(),
+                buf,
+                start + mtu,
+                start,
+                true,
+                self,
+            ) else {
+                break;
+            };
+            let meta = self
+                .streams
+                .write_offload_frame(id, buf, builder.max_size)
+                .expect("the stream has unsent data");
+            self.stats.frame_tx.stream += 1;
+            let mut sent = SentFrames::default();
+            sent.stream_frames.push(meta);
+            let number = builder.exact_number;
+            builder.finish_and_track(now, self, Some(sent), buf);
+            let size = buf.len() - start;
+            self.path.congestion.on_sent(now, size as u64, number);
+            self.path.total_sent = self.path.total_sent.saturating_add(size as u64);
+            self.stats.udp_tx.on_sent(1, size);
+            datagrams.push(start..buf.len());
+        }
+        datagrams
+    }
+
     /// The packets [`offload_stream`](Self::offload_stream) gave out have left:
     /// [`poll_transmit`](Self::poll_transmit) sends again, and those not yet acknowledged
     /// count as sent at `now`, so that one the network delivers late is not called lost for
