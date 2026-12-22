@@ -70,8 +70,11 @@ int qd_port_start(uint16_t port, uint16_t *tx_queues, uint8_t mac_out[6],
     unsigned mbufs = (queues + 2u) * QD_RING_SIZE - 1;
     char name[RTE_MEMPOOL_NAMESIZE];
     snprintf(name, sizeof(name), "quinn_dpdk_%u", port);
-    pools[port] = rte_pktmbuf_pool_create(name, mbufs, 256, 0, RTE_MBUF_DEFAULT_BUF_SIZE,
-                                          rte_eth_dev_socket_id(port));
+    // Senders are ordinary threads that the kernel may preempt inside the pool's
+    // ring. With DPDK's default handler every other thread then spins until that
+    // one runs again; with this one they do not wait for it.
+    pools[port] = rte_pktmbuf_pool_create_by_ops(name, mbufs, 256, 0, RTE_MBUF_DEFAULT_BUF_SIZE,
+                                                 rte_eth_dev_socket_id(port), "ring_mt_rts");
     if (pools[port] == NULL) {
         return -rte_errno;
     }
