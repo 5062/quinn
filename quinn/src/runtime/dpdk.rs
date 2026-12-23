@@ -8,9 +8,12 @@
 //! needs a gateway MAC. The port should be a NIC port dedicated to the bench:
 //! no flow rules isolate the socket's traffic from the kernel's. One polling thread per port
 //! busy-reads the receive queue on DPDK's main lcore (`-l`) and hands datagrams
-//! to the bound sockets. A send writes its frames straight into DPDK's packet
-//! buffers and goes out on the sending thread's own transmit queue; threads
-//! share queues, each under its own lock, only when there are more of them.
+//! to the bound sockets. Each endpoint takes them from its socket on a thread of its
+//! own: one task receives for every connection, and among thousands of others on a
+//! busy runtime it runs too rarely to keep the socket's inbox from filling. A send
+//! writes its frames straight into DPDK's packet buffers and goes out on the sending
+//! thread's own transmit queue; threads share queues, each under its own lock, only
+//! when there are more of them.
 //!
 //! Built only with `QUINN_BUILD_DPDK=1` in the build environment, which needs
 //! DPDK through `pkg-config` (libdpdk).
@@ -22,7 +25,9 @@
 use std::{
     collections::{HashMap, VecDeque},
     ffi::{CString, c_char, c_int, c_void},
-    fmt, io,
+    fmt,
+    future::Future,
+    io,
     io::IoSliceMut,
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     pin::Pin,
@@ -31,7 +36,7 @@ use std::{
         Arc, Mutex, RwLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    task::{Context, Poll, Waker},
+    task::{Context, Poll, Wake, Waker},
     thread,
     time::{Duration, Instant},
 };
@@ -91,6 +96,27 @@ fn check(rc: c_int) -> io::Result<()> {
         0.. => Ok(()),
         _ => Err(io::Error::from_raw_os_error(-rc)),
     }
+}
+
+/// Runs an endpoint's `driver` on a thread of its own until the endpoint is done.
+pub(crate) fn spawn_receiver(driver: impl Future<Output = ()> + Send + 'static) -> io::Result<()> {
+    struct Unpark(thread::Thread);
+    impl Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    thread::Builder::new()
+        .name("quinn-receive".into())
+        .spawn(move || {
+            let waker = Arc::new(Unpark(thread::current())).into();
+            let mut cx = Context::from_waker(&waker);
+            let mut driver = std::pin::pin!(driver);
+            while driver.as_mut().poll(&mut cx).is_pending() {
+                thread::park();
+            }
+        })?;
+    Ok(())
 }
 
 static INITIALIZED: Mutex<bool> = Mutex::new(false);
@@ -611,6 +637,10 @@ impl AsyncUdpSocket for DpdkSocket {
 
     fn may_fragment(&self) -> bool {
         false
+    }
+
+    fn receives_on_own_thread(&self) -> bool {
+        true
     }
 }
 

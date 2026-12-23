@@ -58,6 +58,13 @@ pub trait AsyncUdpSocket: Send + Sync + Debug + 'static {
     /// to register the calling task to be woken when a send should be attempted again.
     fn try_send(&self, transmit: &Transmit) -> io::Result<()>;
 
+    /// Whether the endpoint receives from this socket on a thread of its own instead of a
+    /// task on the runtime
+    #[cfg(quinn_dpdk)]
+    fn receives_on_own_thread(&self) -> bool {
+        false
+    }
+
     /// Receive UDP datagrams, or register to be woken if receiving may succeed in the future
     fn poll_recv(
         &self,

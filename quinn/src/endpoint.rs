@@ -138,6 +138,8 @@ impl Endpoint {
     ) -> io::Result<Self> {
         let addr = socket.local_addr()?;
         let allow_mtud = !socket.may_fragment();
+        #[cfg(quinn_dpdk)]
+        let own_thread = socket.receives_on_own_thread();
         let rc = EndpointRef::new(
             socket,
             proto::Endpoint::new(
@@ -150,14 +152,20 @@ impl Endpoint {
             runtime.clone(),
         );
         let driver = EndpointDriver(rc.clone());
-        runtime.spawn(Box::pin(
-            async {
-                if let Err(e) = driver.await {
-                    tracing::error!("I/O error: {}", e);
-                }
+        let driver = async {
+            if let Err(e) = driver.await {
+                tracing::error!("I/O error: {}", e);
             }
-            .instrument(Span::current()),
-        ));
+        }
+        .instrument(Span::current());
+        #[cfg(quinn_dpdk)]
+        if own_thread {
+            crate::runtime::dpdk::spawn_receiver(driver)?;
+        } else {
+            runtime.spawn(Box::pin(driver));
+        }
+        #[cfg(not(quinn_dpdk))]
+        runtime.spawn(Box::pin(driver));
         Ok(Self {
             inner: rc,
             default_client_config: None,
