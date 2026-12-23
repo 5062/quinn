@@ -51,7 +51,13 @@ async fn echo_over_ring_pair() {
 
     // A thread receives while the runtime is busy; a task receives everything in one turn.
     for (port, turn) in [(4434, None), (4435, Some(Duration::from_secs(10)))] {
-        answers_a_burst(server_config.clone(), &server_device, &client_device, port, turn);
+        answers_a_burst(
+            server_config.clone(),
+            &server_device,
+            &client_device,
+            port,
+            turn,
+        );
     }
 
     let server = Endpoint::new_with_abstract_socket(
@@ -169,12 +175,20 @@ fn answers_a_burst(
     };
     if turn.is_some() {
         // Long enough for the burst to reach the socket's inbox.
-        assert_eq!(answered(Duration::from_millis(200)), 0, "received off the runtime");
+        assert_eq!(
+            answered(Duration::from_millis(200)),
+            0,
+            "received off the runtime"
+        );
         release.send(()).unwrap();
         busy.join().unwrap();
         assert_eq!(answered(Duration::from_secs(5)), BURST, "in one turn");
     } else {
-        assert_eq!(answered(Duration::from_secs(5)), BURST, "from a busy runtime");
+        assert_eq!(
+            answered(Duration::from_secs(5)),
+            BURST,
+            "from a busy runtime"
+        );
         release.send(()).unwrap();
         busy.join().unwrap();
     }
