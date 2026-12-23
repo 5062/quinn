@@ -6,7 +6,7 @@ use std::{
     io::IoSliceMut,
     net::Ipv4Addr,
     sync::{Arc, mpsc},
-    task::{Context, Waker},
+    task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
 
@@ -49,19 +49,22 @@ async fn echo_over_ring_pair() {
     roots.add(cert.cert.der().clone()).unwrap();
     let client_config = ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
 
-    receives_while_the_runtime_is_busy(server_config.clone(), &server_device, &client_device);
+    // A thread receives while the runtime is busy; a task receives everything in one turn.
+    for (port, turn) in [(4434, None), (4435, Some(Duration::from_secs(10)))] {
+        answers_a_burst(server_config.clone(), &server_device, &client_device, port, turn);
+    }
 
     let server = Endpoint::new_with_abstract_socket(
         EndpointConfig::default(),
         Some(server_config),
-        server_device.bind(4433).unwrap(),
+        server_device.bind(4433, None).unwrap(),
         Arc::new(TokioRuntime),
     )
     .unwrap();
     let mut client = Endpoint::new_with_abstract_socket(
         EndpointConfig::default(),
         None,
-        client_device.bind(5000).unwrap(),
+        client_device.bind(5000, None).unwrap(),
         Arc::new(TokioRuntime),
     )
     .unwrap();
@@ -92,17 +95,23 @@ async fn echo_over_ring_pair() {
     echo.await.unwrap();
 }
 
-/// An endpoint answers a datagram while its runtime's only worker is blocked.
-fn receives_while_the_runtime_is_busy(
+/// An endpoint answers `BURST` datagrams while its runtime's only worker is blocked, or with
+/// a `turn`, in the first turn its task gets.
+fn answers_a_burst(
     config: ServerConfig,
     server: &Arc<dpdk::Device>,
     client: &Arc<dpdk::Device>,
+    port: u16,
+    turn: Option<Duration>,
 ) {
+    const BURST: usize = 512;
     let (release, blocked) = mpsc::channel::<()>();
     let (send_ready, ready) = mpsc::channel();
-    let socket = server.bind(4434).unwrap();
+    let socket = server.bind(port, turn).unwrap();
     let busy = std::thread::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
+            // One task poll for each of the main future's, so its yield is one turn.
+            .event_interval(1)
             .build()
             .unwrap()
             .block_on(async {
@@ -115,6 +124,7 @@ fn receives_while_the_runtime_is_busy(
                 .unwrap();
                 send_ready.send(()).unwrap();
                 let _ = blocked.recv();
+                tokio::task::yield_now().await;
                 drop(endpoint);
             })
     });
@@ -124,31 +134,48 @@ fn receives_while_the_runtime_is_busy(
     let mut packet = [0u8; 1200];
     packet[..6].copy_from_slice(&[0xc0, 0x0a, 0x1a, 0x2a, 0x3a, 8]);
     packet[14] = 8;
-    let socket = client.bind(5001).unwrap();
-    socket
-        .try_send(&Transmit {
-            destination: (Ipv4Addr::new(10, 0, 0, 1), 4434).into(),
-            ecn: None,
-            contents: &packet,
-            segment_size: None,
-            src_ip: None,
-        })
-        .unwrap();
-    let mut buf = [0u8; 2048];
-    let mut meta = [RecvMeta::default()];
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while socket
-        .poll_recv(
-            &mut Context::from_waker(Waker::noop()),
-            &mut [IoSliceMut::new(&mut buf)],
-            &mut meta,
-        )
-        .is_pending()
-    {
-        assert!(Instant::now() < deadline, "no answer from a busy runtime");
-        std::thread::sleep(Duration::from_millis(1));
+    let socket = client.bind(port + 1000, None).unwrap();
+    for _ in 0..BURST {
+        socket
+            .try_send(&Transmit {
+                destination: (Ipv4Addr::new(10, 0, 0, 1), port).into(),
+                ecn: None,
+                contents: &packet,
+                segment_size: None,
+                src_ip: None,
+            })
+            .unwrap();
     }
-    assert_eq!(buf[1..5], [0; 4], "not a version negotiation packet");
-    release.send(()).unwrap();
-    busy.join().unwrap();
+    let mut buf = [0u8; 2048];
+    let mut answered = |wait: Duration| {
+        let mut meta = [RecvMeta::default()];
+        let deadline = Instant::now() + wait;
+        let mut answers = 0;
+        while answers < BURST && Instant::now() < deadline {
+            match socket.poll_recv(
+                &mut Context::from_waker(Waker::noop()),
+                &mut [IoSliceMut::new(&mut buf)],
+                &mut meta,
+            ) {
+                Poll::Ready(r) => {
+                    assert_eq!(r.unwrap(), 1);
+                    assert_eq!(buf[1..5], [0; 4], "not a version negotiation packet");
+                    answers += meta[0].len.div_ceil(meta[0].stride);
+                }
+                Poll::Pending => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        answers
+    };
+    if turn.is_some() {
+        // Long enough for the burst to reach the socket's inbox.
+        assert_eq!(answered(Duration::from_millis(200)), 0, "received off the runtime");
+        release.send(()).unwrap();
+        busy.join().unwrap();
+        assert_eq!(answered(Duration::from_secs(5)), BURST, "in one turn");
+    } else {
+        assert_eq!(answered(Duration::from_secs(5)), BURST, "from a busy runtime");
+        release.send(()).unwrap();
+        busy.join().unwrap();
+    }
 }

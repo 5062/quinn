@@ -10,10 +10,11 @@
 //! busy-reads the receive queue on DPDK's main lcore (`-l`) and hands datagrams
 //! to the bound sockets. Each endpoint takes them from its socket on a thread of its
 //! own: one task receives for every connection, and among thousands of others on a
-//! busy runtime it runs too rarely to keep the socket's inbox from filling. A send
-//! writes its frames straight into DPDK's packet buffers and goes out on the sending
-//! thread's own transmit queue; threads share queues, each under its own lock, only
-//! when there are more of them.
+//! busy runtime it runs too rarely to keep the socket's inbox from filling. Where the
+//! runtime has time to spare, a task with longer turns than quinn's usual costs less CPU
+//! (`QUINN_DPDK_RECEIVE_TURN_US`). A send writes its frames straight into DPDK's packet
+//! buffers and goes out on the sending thread's own transmit queue; threads share
+//! queues, each under its own lock, only when there are more of them.
 //!
 //! Built only with `QUINN_BUILD_DPDK=1` in the build environment, which needs
 //! DPDK through `pkg-config` (libdpdk).
@@ -30,6 +31,7 @@ use std::{
     io,
     io::IoSliceMut,
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    num::NonZeroU64,
     pin::Pin,
     ptr, slice,
     sync::{
@@ -148,6 +150,8 @@ pub fn init(args: &[&str]) -> io::Result<()> {
 /// - `QUINN_DPDK_GATEWAY_MAC`: where to send to a peer not heard from yet.
 /// - `QUINN_DPDK_TX_QUEUES`: transmit queues, instead of `tx_queues`, for threads outside
 ///   the runtime that send too (`SendStream::write_chunks_now`).
+/// - `QUINN_DPDK_RECEIVE_TURN_US`: receive in a task on the runtime, for up to this many
+///   microseconds at a time, instead of on a thread.
 ///
 /// The socket takes `socket`'s UDP port and keeps `socket` open so the kernel
 /// does not hand that port to anyone else. The device that the first call starts
@@ -191,8 +195,16 @@ pub(super) fn from_env(
                 .clone()
         }
     };
+    let receive_turn = match std::env::var("QUINN_DPDK_RECEIVE_TURN_US") {
+        Ok(t) => Some(Duration::from_micros(
+            t.parse::<NonZeroU64>()
+                .map_err(|_| invalid("QUINN_DPDK_RECEIVE_TURN_US is not a time above 0"))?
+                .get(),
+        )),
+        Err(_) => None,
+    };
     let local = socket.local_addr()?;
-    let socket = device.bind_kernel(local.port(), local.is_ipv6(), Some(socket))?;
+    let socket = device.bind_kernel(local.port(), local.is_ipv6(), receive_turn, Some(socket))?;
     Ok(socket)
 }
 
@@ -301,15 +313,21 @@ impl Device {
         Ok((a, b))
     }
 
-    /// Binds a socket to UDP port `port` on this device.
-    pub fn bind(self: &Arc<Self>, port: u16) -> io::Result<Arc<DpdkSocket>> {
-        self.bind_kernel(port, false, None)
+    /// Binds a socket to UDP port `port` on this device. Its endpoint receives in a task
+    /// on the runtime for up to `receive_turn` at a time, or on a thread if that is `None`.
+    pub fn bind(
+        self: &Arc<Self>,
+        port: u16,
+        receive_turn: Option<Duration>,
+    ) -> io::Result<Arc<DpdkSocket>> {
+        self.bind_kernel(port, false, receive_turn, None)
     }
 
     fn bind_kernel(
         self: &Arc<Self>,
         port: u16,
         ipv6: bool,
+        receive_turn: Option<Duration>,
         kernel: Option<std::net::UdpSocket>,
     ) -> io::Result<Arc<DpdkSocket>> {
         let inbox = Arc::new(Inbox::default());
@@ -323,6 +341,7 @@ impl Device {
             inbox,
             port,
             ipv6,
+            receive_turn,
             kernel,
         }))
     }
@@ -506,6 +525,7 @@ pub struct DpdkSocket {
     port: u16,
     /// Reports addresses as IPv4-mapped IPv6, as a dual-stack socket would.
     ipv6: bool,
+    receive_turn: Option<Duration>,
     /// Holds the port reserved in the kernel.
     kernel: Option<std::net::UdpSocket>,
 }
@@ -639,8 +659,8 @@ impl AsyncUdpSocket for DpdkSocket {
         false
     }
 
-    fn receives_on_own_thread(&self) -> bool {
-        true
+    fn receive_turn(&self) -> Option<Duration> {
+        self.receive_turn
     }
 }
 

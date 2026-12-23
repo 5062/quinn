@@ -139,7 +139,7 @@ impl Endpoint {
         let addr = socket.local_addr()?;
         let allow_mtud = !socket.may_fragment();
         #[cfg(quinn_dpdk)]
-        let own_thread = socket.receives_on_own_thread();
+        let own_thread = socket.receive_turn().is_none();
         let rc = EndpointRef::new(
             socket,
             proto::Endpoint::new(
@@ -697,7 +697,11 @@ impl EndpointRef {
         runtime: Arc<dyn Runtime>,
     ) -> Self {
         let (sender, events) = mpsc::unbounded_channel();
-        let recv_state = RecvState::new(sender, socket.max_receive_segments(), &inner);
+        #[cfg(quinn_dpdk)]
+        let recv_turn = socket.receive_turn().unwrap_or(RECV_TIME_BOUND);
+        #[cfg(not(quinn_dpdk))]
+        let recv_turn = RECV_TIME_BOUND;
+        let recv_state = RecvState::new(sender, socket.max_receive_segments(), recv_turn, &inner);
         Self(Arc::new(EndpointInner {
             shared: Shared {
                 incoming: Notify::new(),
@@ -761,6 +765,7 @@ impl RecvState {
     fn new(
         sender: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
         max_receive_segments: usize,
+        recv_turn: crate::Duration,
         endpoint: &proto::Endpoint,
     ) -> Self {
         let recv_buf = vec![
@@ -777,7 +782,7 @@ impl RecvState {
             },
             incoming: VecDeque::new(),
             recv_buf: recv_buf.into(),
-            recv_limiter: WorkLimiter::new(RECV_TIME_BOUND),
+            recv_limiter: WorkLimiter::new(recv_turn),
         }
     }
 
