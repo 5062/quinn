@@ -1986,6 +1986,7 @@ impl Connection {
         }
 
         let mut ack_eliciting_acked = false;
+        let mut stream_acked = None;
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
                 if let Some(acked) = info.largest_acked {
@@ -2009,8 +2010,11 @@ impl Connection {
                 // Notify ack frequency that a packet was acked, because it might contain an ACK_FREQUENCY frame
                 self.ack_frequency.on_acked(packet);
 
-                self.on_packet_acked(now, info);
+                self.on_packet_acked(now, info, &mut stream_acked);
             }
+        }
+        if let Some(frame) = stream_acked {
+            self.streams.received_ack_of(frame);
         }
 
         self.path.congestion.on_end_acks(
@@ -2095,7 +2099,15 @@ impl Connection {
 
     // Not timing-aware, so it's safe to call this for inferred acks, such as arise from
     // high-latency handshakes
-    fn on_packet_acked(&mut self, now: Instant, info: SentPacket) {
+    //
+    // Stream frames that continue one another, as the packets of one write do, are released
+    // together: the last run is left in `stream_acked` for the caller to release.
+    fn on_packet_acked(
+        &mut self,
+        now: Instant,
+        info: SentPacket,
+        stream_acked: &mut Option<frame::StreamMeta>,
+    ) {
         self.remove_in_flight(&info);
         if info.ack_eliciting && self.path.challenge.is_none() {
             // Only pass ACKs to the congestion controller if we are not validating the current
@@ -2117,7 +2129,17 @@ impl Connection {
         }
 
         for frame in info.stream_frames {
-            self.streams.received_ack_of(frame);
+            match stream_acked {
+                Some(run) if run.id == frame.id && run.offsets.end == frame.offsets.start => {
+                    run.offsets.end = frame.offsets.end;
+                    run.fin |= frame.fin;
+                }
+                _ => {
+                    if let Some(run) = stream_acked.replace(frame) {
+                        self.streams.received_ack_of(run);
+                    }
+                }
+            }
         }
     }
 
@@ -3081,7 +3103,11 @@ impl Connection {
 
                 let space = &mut self.spaces[SpaceId::Initial];
                 if let Some(info) = space.take(0) {
-                    self.on_packet_acked(now, info);
+                    let mut stream_acked = None;
+                    self.on_packet_acked(now, info, &mut stream_acked);
+                    if let Some(frame) = stream_acked {
+                        self.streams.received_ack_of(frame);
+                    }
                 };
 
                 self.discard_space(now, SpaceId::Initial); // Make sure we clean up after any retransmitted Initials
