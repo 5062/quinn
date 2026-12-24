@@ -656,7 +656,7 @@ impl StreamsState {
                 continue;
             }
 
-            // `offload_frame` leaves a stream queued after taking the last of its data
+            // A stream written again after `offload_frame` drained it can be queued twice
             if !stream.is_pending() {
                 continue;
             }
@@ -730,6 +730,10 @@ impl StreamsState {
         if fin {
             stream.fin_pending = false;
         }
+        // Left queued, the stream would have `poll_transmit` start a packet it has nothing for
+        if !stream.is_pending() {
+            self.pending.remove(id);
+        }
         Some(frame::StreamMeta {
             id,
             offsets,
@@ -778,6 +782,10 @@ impl StreamsState {
             let data = stream.pending.get(offsets.clone());
             offsets.start += data.len() as u64;
             buf.put_slice(data);
+        }
+        // Left queued, the stream would have `poll_transmit` start a packet it has nothing for
+        if !stream.is_pending() {
+            self.pending.remove(id);
         }
         Some(meta)
     }

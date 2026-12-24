@@ -417,6 +417,8 @@ fn offload_build_delivery(withhold: Option<usize>, unsealed: bool) -> (Vec<usize
     );
     // The data is spoken for: a second call has nothing to build
     assert!(conn.offload_build(now, s, &mut Vec::new()).is_empty());
+    // and `poll_transmit` has no reason to start a packet
+    assert!(conn.poll_transmit(now, 1, &mut Vec::new()).is_none());
     for (i, range) in datagrams.iter().enumerate() {
         if Some(i) != withhold {
             let at = pair.time + pair.latency;

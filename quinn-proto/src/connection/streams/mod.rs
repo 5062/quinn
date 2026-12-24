@@ -449,6 +449,12 @@ impl PendingStreamsQueue {
         self.next.take().or_else(|| self.streams.pop())
     }
 
+    /// Drop stream `id` from the queue, once something else has taken the last of its data
+    fn remove(&mut self, id: StreamId) {
+        self.next.take_if(|s| s.id == id);
+        self.streams.retain(|s| s.id != id);
+    }
+
     fn clear(&mut self) {
         self.next = None;
         self.streams.clear();
