@@ -475,6 +475,67 @@ fn offload_build_lost_is_retransmitted() {
     offload_build_delivery(Some(1), true);
 }
 
+/// While lost data waits for `poll_transmit` to resend it, `offload_build` builds only the
+/// stream's new data, not empty packets until the congestion window fills.
+#[test]
+fn offload_build_leaves_lost_data() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    let now = pair.time;
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let lost_before = pair.client_conn_mut(client_ch).stats().path.lost_packets;
+
+    // The first of the packets never arrives, and the client learns so from the peer's ACKs,
+    // without a turn of `poll_transmit`
+    pair.client_send(client_ch, s).write(&[1; 8000]).unwrap();
+    let mut buf = Vec::new();
+    let conn = pair.client_conn_mut(client_ch);
+    let datagrams = conn.offload_build(now, s, &mut buf);
+    for range in &datagrams[1..] {
+        pair.server
+            .inbound
+            .push_back((now, None, buf[range.clone()].into()));
+    }
+    pair.drive_server();
+    let server_addr = pair.server.addr;
+    while let Some((at, ecn, packet)) = pair.client.inbound.pop_front() {
+        let event =
+            pair.client
+                .endpoint
+                .handle(at, server_addr, None, ecn, packet, &mut Vec::new());
+        let Some(DatagramEvent::ConnectionEvent(_, event)) = event else {
+            panic!("the server sent something else than an ACK");
+        };
+        pair.client_conn_mut(client_ch).handle_event(event);
+    }
+    let lost = pair.client_conn_mut(client_ch).stats().path.lost_packets;
+    assert_eq!(lost - lost_before, 1);
+
+    pair.client_send(client_ch, s).write(&[2; 100]).unwrap();
+    buf.clear();
+    let conn = pair.client_conn_mut(client_ch);
+    let datagrams = conn.offload_build(now, s, &mut buf);
+    assert_eq!(datagrams.len(), 1);
+    assert!(conn.offload_build(now, s, &mut Vec::new()).is_empty());
+    pair.server
+        .inbound
+        .push_back((now, None, buf[datagrams[0].clone()].into()));
+
+    // The lost data is still queued, and the ordinary path resends it
+    pair.client_send(client_ch, s).finish().unwrap();
+    pair.drive();
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(true).unwrap();
+    let mut got = Vec::new();
+    while let Some(chunk) = chunks.next(usize::MAX).unwrap() {
+        got.extend_from_slice(&chunk.bytes);
+    }
+    let _ = chunks.finalize();
+    assert_eq!(got, [vec![1; 8000], vec![2; 100]].concat());
+}
+
 /// Packets handed to an outside sender that never reach the peer are found lost and resent
 /// by the ordinary send path.
 #[test]

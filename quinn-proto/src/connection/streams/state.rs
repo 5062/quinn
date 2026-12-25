@@ -743,11 +743,13 @@ impl StreamsState {
     }
 
     /// Whether stream `id` has never-sent data for [`write_offload_frame`](Self::write_offload_frame)
+    ///
+    /// Lost data waiting to be sent again does not count: `write_offload_frame` leaves it queued.
     pub(crate) fn has_unsent(&self, id: StreamId) -> bool {
         self.send
             .get(&id)
             .and_then(|s| s.as_ref())
-            .is_some_and(|s| !s.is_reset() && s.pending.has_unsent_data())
+            .is_some_and(|s| !s.is_reset() && s.pending.unsent() != s.pending.offset())
     }
 
     /// Writes one STREAM frame of stream `id`'s never-sent data into `buf`, sized for a packet
