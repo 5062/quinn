@@ -18,10 +18,11 @@
 //!
 //! Where DPDK's arguments also give it a crypto device that has AES-GCM, such as a
 //! BlueField-3's (`-a DEVICE,class=crypto:eth,algo=1`), `SendStream::write_chunks_now` seals on
-//! it instead of on the calling thread. See [`Engine`].
+//! it instead of on the calling thread. See [`Engine`]. With `QUINN_DPDK_ENGINE=1` it drives
+//! the engine of the port's BlueField-3 itself, which costs the CPU less: see `dpdk/engine.c`.
 //!
 //! Built only with `QUINN_BUILD_DPDK=1` in the build environment, which needs
-//! DPDK through `pkg-config` (libdpdk).
+//! DPDK and rdma-core through `pkg-config` (libdpdk, libmlx5, libibverbs).
 //!
 //! [`TokioRuntime`](super::TokioRuntime) returns this socket from
 //! `wrap_udp_socket` when `QUINN_DPDK_EAL` is set, so an application that builds
@@ -39,7 +40,7 @@ use std::{
     pin::Pin,
     ptr, slice,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll, Wake, Waker},
@@ -47,6 +48,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
 use proto::{UnsealedPacket, crypto::SealingKeys};
 use udp::{EcnCodepoint, RecvMeta, Transmit};
 
@@ -62,6 +64,14 @@ const HEADERS: usize = 14 + 20 + 8;
 const TAG: usize = 16;
 /// Seals a queue pair holds, matching the shim's.
 const SEAL_DEPTH: usize = 256;
+/// What `dpdk/engine.c` lays out: a lane's pieces, the slots joined to each, the size of both,
+/// and where a slot has its headers for the wire and its own part of the packet.
+const PIECES: usize = 256;
+const COPIES: usize = 4;
+const PIECE: usize = 1536;
+const SLOT: usize = 2048;
+const SLOT_WIRE: usize = 64;
+const SLOT_HEAD: std::ops::Range<usize> = 192..320;
 /// How long a queue pair's sender may leave seals uncollected before the polling thread
 /// collects them: longer than a sender takes from one copy to the next, so that this happens
 /// only to the last copies of a run.
@@ -103,6 +113,50 @@ mod ffi {
         pub(super) fn qd_seal_post(queue: u16, seals: *const Seal, n: u16) -> u16;
         pub(super) fn qd_seal_collect(queue: u16, mbufs: *mut *mut c_void, sealed: *mut u8) -> u16;
         pub(super) fn qd_tx_free(mbufs: *mut *mut c_void, n: u16);
+        pub(super) fn qd_engine_open(
+            port: u16,
+            lanes: u16,
+            slots: *mut *mut u8,
+            pieces: *mut *mut u8,
+        ) -> c_int;
+        pub(super) fn qd_engine_key(key: *const u8, header_key: *const u8, len: u16)
+        -> *mut c_void;
+        pub(super) fn qd_engine_key_free(key: *mut c_void);
+        pub(super) fn qd_engine_key_prefetch(key: *const c_void);
+        pub(super) fn qd_engine_post(lane: u16, packets: *const Prepared, n: u16);
+        pub(super) fn qd_engine_turn(lane: u16, sent: *mut u64, done: *mut u64) -> u32;
+        #[cfg(all(test, target_arch = "aarch64"))]
+        pub(super) fn qd_engine_protect(
+            key: *const u8,
+            header_key: *const u8,
+            len: c_int,
+            nonce: *const u8,
+            payload: *const u8,
+            header: *mut u8,
+            header_len: c_int,
+        );
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct Prepared {
+        pub(super) key: *const c_void,
+        pub(super) slot: u16,
+        pub(super) header_len: u16,
+        pub(super) head_len: u16,
+        pub(super) tail_len: u16,
+        pub(super) nonce: [u8; 12],
+    }
+
+    impl Prepared {
+        pub(super) const NONE: Self = Self {
+            key: std::ptr::null(),
+            slot: 0,
+            header_len: 0,
+            head_len: 0,
+            tail_len: 0,
+            nonce: [0; 12],
+        };
     }
 
     #[repr(C)]
@@ -195,6 +249,9 @@ pub fn init(args: &[&str]) -> io::Result<()> {
 /// - `QUINN_DPDK_GATEWAY_MAC`: where to send to a peer not heard from yet.
 /// - `QUINN_DPDK_TX_QUEUES`: transmit queues, instead of `tx_queues`, for threads outside
 ///   the runtime that send too (`SendStream::write_chunks_now`).
+/// - `QUINN_DPDK_ENGINE`: with `1`, seal what those threads send on the port's AES-GCM engine,
+///   which a BlueField-3 has, through queues of this socket's own instead of a DPDK crypto
+///   device. The process needs `CAP_NET_RAW` and `CAP_SYS_RAWIO`.
 /// - `QUINN_DPDK_RECEIVE_TURN_US`: receive in a task on the runtime, for up to this many
 ///   microseconds at a time, instead of on a thread.
 ///
@@ -290,6 +347,8 @@ pub struct Device {
 /// Seals left when a sender stops are finished by the polling thread, or by their connection's
 /// driver when it has a packet of its own to send, which must not pass them.
 struct Engine {
+    /// `dpdk/engine.c` drives the engine, and not DPDK's crypto device.
+    direct: bool,
     lanes: Box<[Lane]>,
     started: Instant,
     /// Packets sealed, those of them the polling thread or a driver collected, and those
@@ -298,6 +357,44 @@ struct Engine {
     swept: AtomicU64,
     failed: AtomicU64,
 }
+
+/// A lane's packets on an engine that `dpdk/engine.c` drives.
+#[derive(Default)]
+struct Direct {
+    slots: Memory,
+    pieces: Memory,
+    /// For each slot, how many packets had been posted after the last one in it.
+    used: Box<[u64]>,
+    /// The data in each piece, if other packets may share it. Holding it keeps its address
+    /// from being given to other data.
+    // shortcut: a piece keeps the whole object its data is from until other data takes the
+    // piece, up to PIECES objects a lane; copy a tag instead if objects of megabytes come.
+    held: Box<[Option<Bytes>]>,
+    /// The slot to use next of each piece.
+    next: Box<[u8]>,
+    /// The piece used last for data nobody shares.
+    spare: usize,
+    /// What each post gave the engine and is not sent, oldest first: `posted` after it, its
+    /// packets, and their key.
+    posts: VecDeque<(u64, usize, Arc<EngineKey>)>,
+    /// Packets posted so far, and those the NIC is done with.
+    posted: u64,
+    freed: u64,
+    /// The device failed a request, which stops the lane for good.
+    dead: bool,
+}
+
+/// Memory the engine and the NIC use too.
+struct Memory(*mut u8);
+
+impl Default for Memory {
+    fn default() -> Self {
+        Self(ptr::null_mut())
+    }
+}
+
+// Only whoever holds the lane's lock uses it.
+unsafe impl Send for Memory {}
 
 #[derive(Default)]
 struct Lane {
@@ -315,6 +412,8 @@ struct Seals {
     frames: VecDeque<Posted>,
     /// How many of them, from the front, the engine has finished.
     done: usize,
+    /// With [`Engine::direct`], instead of those.
+    direct: Direct,
 }
 
 /// A frame on the engine.
@@ -333,11 +432,35 @@ struct Posted {
 // The mbuf belongs to whoever holds the lane's lock.
 unsafe impl Send for Posted {}
 
+/// Data that packets may leave out, and the offset it has in their stream.
+#[derive(Default)]
+pub(crate) struct Shared {
+    pub(crate) data: Bytes,
+    pub(crate) offset: u64,
+}
+
+impl Shared {
+    /// The part of the stream that it is
+    pub(crate) fn range(&self) -> std::ops::Range<u64> {
+        self.offset..self.offset + self.data.len() as u64
+    }
+
+    /// The data at `range` of the stream, or none if that is empty.
+    fn get(&self, range: &std::ops::Range<u64>) -> &[u8] {
+        if range.is_empty() {
+            return &[];
+        }
+        &self.data[(range.start - self.offset) as usize..(range.end - self.offset) as usize]
+    }
+}
+
 /// One connection's 1-RTT key for one key phase, on the engine.
 pub(crate) struct EngineKey {
     keys: SealingKeys,
     /// A session for each header length met, which a session fixes.
     sessions: Mutex<Vec<(usize, *mut c_void)>>,
+    /// With [`Engine::direct`], instead of those: null if it was refused.
+    direct: OnceLock<*mut c_void>,
     refused: AtomicBool,
     /// Packets under this key that the engine still has, and the lane they are on.
     pending: AtomicUsize,
@@ -353,6 +476,7 @@ impl EngineKey {
         Self {
             keys,
             sessions: Mutex::default(),
+            direct: OnceLock::new(),
             refused: AtomicBool::new(false),
             pending: AtomicUsize::new(0),
             lane: AtomicUsize::new(0),
@@ -375,13 +499,38 @@ impl EngineKey {
         let session =
             unsafe { ffi::qd_seal_session(key.as_ptr(), key.len() as u16, header_len as u16) };
         if session.is_null() {
-            if !self.refused.swap(true, Ordering::Relaxed) {
-                tracing::warn!("the crypto device refused a key; sealing in software");
-            }
+            self.refuse();
             return None;
         }
         sessions.push((header_len, session));
         Some(session)
+    }
+
+    /// The key as `dpdk/engine.c` has it, made the first time.
+    fn direct(&self) -> Option<*const c_void> {
+        let key = *self.direct.get_or_init(|| {
+            let (key, header_key) = (&self.keys.key, &self.keys.header_key);
+            let key =
+                unsafe { ffi::qd_engine_key(key.as_ptr(), header_key.as_ptr(), key.len() as u16) };
+            if key.is_null() {
+                self.refuse();
+            }
+            key
+        });
+        (!key.is_null()).then_some(key.cast_const())
+    }
+
+    /// Fetches the key into the CPU's caches ahead of its use.
+    pub(crate) fn prefetch(&self) {
+        if let Some(key) = self.direct.get().filter(|key| !key.is_null()) {
+            unsafe { ffi::qd_engine_key_prefetch(*key) };
+        }
+    }
+
+    fn refuse(&self) {
+        if !self.refused.swap(true, Ordering::Relaxed) {
+            tracing::warn!("the crypto device refused a key; sealing in software");
+        }
     }
 }
 
@@ -389,6 +538,9 @@ impl Drop for EngineKey {
     fn drop(&mut self) {
         for (_, session) in self.sessions.get_mut().unwrap().drain(..) {
             unsafe { ffi::qd_seal_session_free(session) };
+        }
+        if let Some(&key) = self.direct.get().filter(|key| !key.is_null()) {
+            unsafe { ffi::qd_engine_key_free(key) };
         }
     }
 }
@@ -432,7 +584,7 @@ impl Device {
             tx_no_mbuf: AtomicU64::new(0),
             tx_queue_full: AtomicU64::new(0),
             rx_inbox_full: AtomicU64::new(0),
-            engine: Engine::open(queues)?,
+            engine: Engine::open(port, queues)?,
         });
         // Fewer queues than threads means threads wait on one another, and
         // software checksums cost CPU per frame, so those cases pass relay log
@@ -653,11 +805,18 @@ impl Device {
         engine: &Engine,
         header: &Header,
         buf: &[u8],
+        shared: &Shared,
         packets: &[UnsealedPacket],
         key: &Arc<EngineKey>,
     ) {
         let queue = TX_QUEUE.with(|q| *q) % self.tx.len();
         let lane = &engine.lanes[queue];
+        if engine.direct {
+            for packets in packets.chunks(BURST) {
+                self.seal_direct(engine, queue, header, buf, shared, packets, key);
+            }
+            return;
+        }
         for packets in packets.chunks(BURST) {
             let n = packets.len();
             let mut sessions = [ptr::null_mut::<c_void>(); BURST];
@@ -718,9 +877,170 @@ impl Device {
         }
     }
 
+    /// [`seal`](Self::seal) for [`Engine::direct`], for up to [`BURST`] packets. Copies what of
+    /// `shared` no packet before had, and the packets' own bytes.
+    #[allow(clippy::too_many_arguments)]
+    fn seal_direct(
+        &self,
+        engine: &Engine,
+        queue: usize,
+        header: &Header,
+        buf: &[u8],
+        shared: &Shared,
+        packets: &[UnsealedPacket],
+        key: &Arc<EngineKey>,
+    ) {
+        let lane = &engine.lanes[queue];
+        let mut seals = lane.seals.lock().unwrap();
+        let lane_free = |seals: &mut Seals, posted: u64| {
+            while seals.direct.freed < posted && !seals.direct.dead {
+                self.collect(engine, queue, seals);
+            }
+        };
+        let end = seals.direct.posted + packets.len() as u64;
+        lane_free(&mut seals, end.saturating_sub(SEAL_DEPTH as u64));
+        let Some(raw_key) = key.direct().filter(|_| !seals.direct.dead) else {
+            key.refuse();
+            engine
+                .failed
+                .fetch_add(packets.len() as u64, Ordering::Relaxed);
+            return;
+        };
+        key.lane.store(queue, Ordering::Relaxed);
+        let mut posts = [ffi::Prepared::NONE; BURST];
+        let mut n = 0;
+        for packet in packets {
+            let datagram = &buf[packet.datagram.clone()];
+            let tail = shared.get(&packet.left_out);
+            let own = &datagram[..datagram.len() - TAG - tail.len()];
+            let (head, rest) = own.split_at(own.len().min(SLOT_HEAD.len()));
+            // Packets of one object are over 1,024 bytes apart in it, unless the path's MTU is
+            // small, so each has a piece of its own
+            let shares = rest.is_empty() && !tail.is_empty();
+            let piece = if shares {
+                let object = shared.data.as_ptr() as usize / 64;
+                let at = tail.as_ptr() as usize - shared.data.as_ptr() as usize;
+                object.wrapping_mul(0x9e37_79b9) / 1024 + at / 1024
+            } else {
+                seals.direct.spare += 1;
+                seals.direct.spare
+            } % PIECES;
+            let held = seals.direct.held[piece].as_ref();
+            let hit = shares
+                && held.is_some_and(|h| h.as_ptr() == tail.as_ptr() && h.len() == tail.len());
+            let slot = piece * COPIES + usize::from(seals.direct.next[piece]) % COPIES;
+            let used = &seals.direct.used;
+            let busy = match hit {
+                true => used[slot],
+                false => used[piece * COPIES..][..COPIES]
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap(),
+            };
+            if busy > seals.direct.freed {
+                // It may be in use by a packet before this one, so give those to the engine
+                self.post_direct(engine, queue, &mut seals, &posts[..n], key);
+                n = 0;
+                lane_free(&mut seals, busy);
+            }
+            let direct = &mut seals.direct;
+            if !hit {
+                // Free, so neither the engine nor the NIC reads it
+                let to = unsafe {
+                    slice::from_raw_parts_mut(
+                        direct.pieces.0.add((queue * PIECES + piece) * PIECE),
+                        PIECE,
+                    )
+                };
+                to[..rest.len()].copy_from_slice(rest);
+                to[rest.len()..][..tail.len()].copy_from_slice(tail);
+                direct.held[piece] = shares.then(|| shared.data.slice_ref(tail));
+            }
+            direct.next[piece] = direct.next[piece].wrapping_add(1);
+            direct.used[slot] = direct.posted + n as u64 + 1;
+            let to = unsafe {
+                slice::from_raw_parts_mut(
+                    direct.slots.0.add((queue * PIECES * COPIES + slot) * SLOT),
+                    SLOT_HEAD.end,
+                )
+            };
+            to[SLOT_HEAD.end - head.len()..].copy_from_slice(head);
+            write_headers(&mut to[SLOT_WIRE..], header, datagram.len());
+            posts[n] = ffi::Prepared {
+                key: raw_key,
+                slot: slot as u16,
+                header_len: packet.header_len as u16,
+                head_len: head.len() as u16,
+                tail_len: (rest.len() + tail.len()) as u16,
+                nonce: key.keys.nonce(packet.number),
+            };
+            n += 1;
+        }
+        self.post_direct(engine, queue, &mut seals, &posts[..n], key);
+        self.collect(engine, queue, &mut seals);
+    }
+
+    fn post_direct(
+        &self,
+        engine: &Engine,
+        queue: usize,
+        seals: &mut Seals,
+        posts: &[ffi::Prepared],
+        key: &Arc<EngineKey>,
+    ) {
+        if posts.is_empty() {
+            return;
+        }
+        unsafe { ffi::qd_engine_post(queue as u16, posts.as_ptr(), posts.len() as u16) };
+        let direct = &mut seals.direct;
+        direct.posted += posts.len() as u64;
+        key.pending.fetch_add(posts.len(), Ordering::Release);
+        direct
+            .posts
+            .push_back((direct.posted, posts.len(), key.clone()));
+        let lane = &engine.lanes[queue];
+        lane.posted_us.store(engine.now_us(), Ordering::Relaxed);
+        lane.busy.store(true, Ordering::Relaxed);
+    }
+
+    /// [`collect`](Self::collect) for [`Engine::direct`].
+    fn collect_direct(&self, engine: &Engine, queue: usize, direct: &mut Direct) -> usize {
+        let mut sent = 0;
+        let failed = unsafe { ffi::qd_engine_turn(queue as u16, &mut sent, &mut direct.freed) };
+        if failed != 0 && !direct.dead {
+            direct.dead = true;
+            tracing::error!(
+                queue,
+                syndrome = format!("{:#06x}", failed & 0xffff),
+                "the crypto engine failed a request; its connections seal in software"
+            );
+        }
+        let mut n = 0;
+        while (direct.posts.front()).is_some_and(|(end, ..)| *end <= sent || failed != 0) {
+            let (_, packets, key) = direct.posts.pop_front().unwrap();
+            if failed != 0 {
+                // Loss recovery sends them again
+                key.refuse();
+                engine.failed.fetch_add(packets as u64, Ordering::Relaxed);
+            }
+            key.pending.fetch_sub(packets, Ordering::Release);
+            n += packets;
+        }
+        if failed == 0 {
+            engine.sealed.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        let busy = !direct.posts.is_empty();
+        engine.lanes[queue].busy.store(busy, Ordering::Relaxed);
+        n
+    }
+
     /// Finishes up to [`BURST`] frames the engine has sealed on lane `queue`, whose `seals` is
     /// locked, and sends the bursts that completes. Returns how many frames it sent.
     fn collect(&self, engine: &Engine, queue: usize, seals: &mut Seals) -> usize {
+        if engine.direct {
+            return self.collect_direct(engine, queue, &mut seals.direct);
+        }
         let mut mbufs = [ptr::null_mut::<c_void>(); BURST];
         let mut sealed = [0u8; BURST];
         let n =
@@ -841,20 +1161,43 @@ impl Device {
 }
 
 impl Engine {
-    /// Starts DPDK's crypto device, if it has one that no other port took.
-    fn open(queues: u16) -> io::Result<Option<Self>> {
-        match -unsafe { ffi::qd_seal_open(queues) } {
-            0 => {}
-            // ENODEV and EBUSY
-            19 | 16 => return Ok(None),
-            errno => return Err(io::Error::from_raw_os_error(errno)),
+    /// Opens the engine of port `port` if `QUINN_DPDK_ENGINE` asks for it, or else starts
+    /// DPDK's crypto device, if it has one that no other port took.
+    fn open(port: u16, queues: u16) -> io::Result<Option<Self>> {
+        let mut lanes: Box<[Lane]> = (0..queues).map(|_| Lane::default()).collect();
+        let direct = std::env::var("QUINN_DPDK_ENGINE").is_ok_and(|v| v == "1");
+        if direct {
+            let (mut slots, mut pieces) = (ptr::null_mut(), ptr::null_mut());
+            check(unsafe { ffi::qd_engine_open(port, queues, &mut slots, &mut pieces) })?;
+            for lane in &mut lanes {
+                lane.seals.get_mut().unwrap().direct = Direct {
+                    slots: Memory(slots),
+                    pieces: Memory(pieces),
+                    used: vec![0; PIECES * COPIES].into(),
+                    held: vec![None; PIECES].into(),
+                    next: vec![0; PIECES].into(),
+                    ..Direct::default()
+                };
+            }
+            tracing::info!(
+                port,
+                "sealing 1-RTT packets sent at once on the port's engine"
+            );
+        } else {
+            match -unsafe { ffi::qd_seal_open(queues) } {
+                0 => {}
+                // ENODEV and EBUSY
+                19 | 16 => return Ok(None),
+                errno => return Err(io::Error::from_raw_os_error(errno)),
+            }
+            let name = unsafe { CStr::from_ptr(ffi::qd_seal_name()) };
+            tracing::info!(device = ?name, "sealing 1-RTT packets sent at once on a crypto device");
         }
         // Before the endpoint has a connection, whose handshake derives the secret
         proto::crypto::rustls::keep_traffic_secrets();
-        let name = unsafe { CStr::from_ptr(ffi::qd_seal_name()) };
-        tracing::info!(device = ?name, "sealing 1-RTT packets sent at once on a crypto device");
         Ok(Some(Self {
-            lanes: (0..queues).map(|_| Lane::default()).collect(),
+            direct,
+            lanes,
             started: Instant::now(),
             sealed: AtomicU64::new(0),
             swept: AtomicU64::new(0),
@@ -949,6 +1292,11 @@ impl DpdkSocket {
         })
     }
 
+    /// Whether [`seal`](Self::seal) takes packets that leave shared data out.
+    pub(crate) fn takes_shared(&self) -> bool {
+        self.device.engine.as_ref().is_some_and(|e| e.direct)
+    }
+
     /// Whether [`seal`](Self::seal) has an engine.
     pub(crate) fn has_engine(&self) -> bool {
         self.device.engine.is_some()
@@ -961,15 +1309,20 @@ impl DpdkSocket {
         destination: SocketAddr,
         ecn: Option<EcnCodepoint>,
         buf: &[u8],
+        shared: &Shared,
         packets: &[UnsealedPacket],
         key: &Arc<EngineKey>,
     ) -> io::Result<()> {
         let engine = self.device.engine.as_ref().expect("has_engine");
         let header = self.header(destination, ecn)?;
-        if packets.iter().any(|p| HEADERS + p.datagram.len() > STRIDE) {
+        let longest = match engine.direct {
+            true => PIECE,
+            false => STRIDE - HEADERS,
+        };
+        if packets.iter().any(|p| p.datagram.len() > longest) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        self.device.seal(engine, &header, buf, packets, key);
+        self.device.seal(engine, &header, buf, shared, packets, key);
         Ok(())
     }
 
@@ -1094,13 +1447,23 @@ struct Header {
 /// With `csum_offload` the NIC computes the checksums, so the IPv4 checksum is
 /// left zero and the UDP field holds the pseudo-header sum, as DPDK expects.
 fn write(out: &mut [u8], h: &Header, payload: &[u8], csum_offload: bool) -> usize {
+    write_headers(out, h, payload.len());
+    out[HEADERS..HEADERS + payload.len()].copy_from_slice(payload);
+    if !csum_offload {
+        sum_in_software(&mut out[..HEADERS + payload.len()]);
+    }
+    HEADERS + payload.len()
+}
+
+/// Writes the headers of [`write`] for `payload_len` bytes, their checksums left to the NIC.
+fn write_headers(out: &mut [u8], h: &Header, payload_len: usize) {
     out[0..6].copy_from_slice(&h.dst_mac);
     out[6..12].copy_from_slice(&h.src_mac);
     out[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
     let ip = &mut out[14..34];
     ip[0] = 0x45;
     ip[1] = h.ecn & 0b11;
-    ip[2..4].copy_from_slice(&((20 + 8 + payload.len()) as u16).to_be_bytes());
+    ip[2..4].copy_from_slice(&((20 + 8 + payload_len) as u16).to_be_bytes());
     ip[4..6].fill(0);
     ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // don't fragment
     ip[8] = 64;
@@ -1111,17 +1474,11 @@ fn write(out: &mut [u8], h: &Header, payload: &[u8], csum_offload: bool) -> usiz
     let udp = &mut out[34..42];
     udp[0..2].copy_from_slice(&h.src.port().to_be_bytes());
     udp[2..4].copy_from_slice(&h.dst.port().to_be_bytes());
-    let udp_len = (8 + payload.len()) as u16;
+    let udp_len = (8 + payload_len) as u16;
     udp[4..6].copy_from_slice(&udp_len.to_be_bytes());
-    udp[6..8].fill(0);
-    out[HEADERS..HEADERS + payload.len()].copy_from_slice(payload);
     let pseudo = word_sum(&out[26..34]) + 17 + u64::from(udp_len);
     // The pseudo-header sum, folded but not complemented.
     out[40..42].copy_from_slice(&(!fold(pseudo)).to_be_bytes());
-    if !csum_offload {
-        sum_in_software(&mut out[..HEADERS + payload.len()]);
-    }
-    HEADERS + payload.len()
 }
 
 /// Completes the checksums of a frame that [`write`] left to the NIC.
@@ -1296,6 +1653,70 @@ mod tests {
             };
             nic[40..42].copy_from_slice(&udp_sum.to_be_bytes());
             assert_eq!(&nic[..len], &software[..len]);
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn headers_protected_before_sealing() {
+        let hex = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        // RFC 9001 A.3, then the same packet under AES-256 and with other packet number
+        // lengths, from Python's cryptography package
+        for (key, header_key, header, protected) in [
+            (
+                "cf3a5331653c364c88f0f379b6067e37",
+                "c206b8d9b9f0f37644430b490eeaa314",
+                "c1000000010008f067a5502a4262b50040750001",
+                "cf000000010008f067a5502a4262b5004075c0d9",
+            ),
+            (
+                "cf3a5331653c364c88f0f379b6067e37",
+                "c206b8d9b9f0f37644430b490eeaa314",
+                "408394c8f03e51570801",
+                "5e8394c8f03e51570893",
+            ),
+            (
+                "cf3a5331653c364c88f0f379b6067e37c206b8d9b9f0f37644430b490eeaa314",
+                "c206b8d9b9f0f37644430b490eeaa314cf3a5331653c364c88f0f379b6067e37",
+                "418394c8f03e5157080102",
+                "5a8394c8f03e515708a042",
+            ),
+            (
+                "cf3a5331653c364c88f0f379b6067e37",
+                "c206b8d9b9f0f37644430b490eeaa314",
+                "428394c8f03e515708010203",
+                "538394c8f03e51570896e817",
+            ),
+            (
+                "cf3a5331653c364c88f0f379b6067e37c206b8d9b9f0f37644430b490eeaa314",
+                "c206b8d9b9f0f37644430b490eeaa314cf3a5331653c364c88f0f379b6067e37",
+                "438394c8f03e51570801020304",
+                "578394c8f03e515708fbf5788d",
+            ),
+        ] {
+            let (key, header_key, mut header) = (hex(key), hex(header_key), hex(header));
+            let (nonce, payload) = (
+                hex("0ac1493ca1905853b0bba03f"),
+                hex("02000000000600405a020000560303eefce7f7"),
+            );
+            let (len, header_len) = (key.len() as c_int, header.len() as c_int);
+            unsafe {
+                ffi::qd_engine_protect(
+                    key.as_ptr(),
+                    header_key.as_ptr(),
+                    len,
+                    nonce.as_ptr(),
+                    payload.as_ptr(),
+                    header.as_mut_ptr(),
+                    header_len,
+                )
+            };
+            assert_eq!(header, hex(protected));
         }
     }
 

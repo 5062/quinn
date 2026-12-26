@@ -2,6 +2,7 @@ use std::{
     collections::{VecDeque, hash_map},
     convert::TryFrom,
     mem,
+    ops::Range,
 };
 
 use bytes::BufMut;
@@ -754,13 +755,15 @@ impl StreamsState {
 
     /// Writes one STREAM frame of stream `id`'s never-sent data into `buf`, sized for a packet
     /// ending at `max_buf_size` as [`write_stream_frames`](Self::write_stream_frames) sizes it.
-    /// Returns `None`, writing nothing, when the stream has no such data.
+    /// Returns `None`, writing nothing, when the stream has no such data. Leaves zeros for data in
+    /// the range `shared` that ends the frame, unless that is short, and returns its range.
     pub(crate) fn write_offload_frame(
         &mut self,
         id: StreamId,
         buf: &mut Vec<u8>,
         max_buf_size: usize,
-    ) -> Option<frame::StreamMeta> {
+        shared: &Range<u64>,
+    ) -> Option<(frame::StreamMeta, Range<u64>)> {
         if buf.len() + frame::Stream::SIZE_BOUND >= max_buf_size || !self.has_unsent(id) {
             return None;
         }
@@ -780,7 +783,14 @@ impl StreamsState {
         };
         meta.encode(encode_length, buf);
         let mut offsets = meta.offsets.clone();
+        let mut left_out = 0..0;
         while offsets.start != offsets.end {
+            let rest = (offsets.end - offsets.start) as usize;
+            if shared.start <= offsets.start && offsets.end <= shared.end && rest >= 64 {
+                buf.resize(buf.len() + rest, 0);
+                left_out = offsets;
+                break;
+            }
             let data = stream.pending.get(offsets.clone());
             offsets.start += data.len() as u64;
             buf.put_slice(data);
@@ -789,7 +799,12 @@ impl StreamsState {
         if !stream.is_pending() {
             self.pending.remove(id);
         }
-        Some(meta)
+        Some((meta, left_out))
+    }
+
+    pub(crate) fn written(&self, id: StreamId) -> u64 {
+        let stream = self.send.get(&id).and_then(|s| s.as_ref());
+        stream.map_or(0, |s| s.offset())
     }
 
     /// Notify the application that new streams were opened or a stream became readable.

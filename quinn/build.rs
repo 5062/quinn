@@ -18,18 +18,18 @@ fn main() {
     }
 }
 
-/// Compiles `dpdk/shim.c` against the DPDK that `pkg-config` finds.
+/// Compiles `dpdk/` against the DPDK, libmlx5 and libibverbs that `pkg-config` finds.
 fn build_dpdk_shim() {
-    println!("cargo:rerun-if-changed=dpdk/shim.c");
+    println!("cargo:rerun-if-changed=dpdk");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
     let flags = |arg: &str| -> Vec<String> {
         let out = std::process::Command::new("pkg-config")
-            .args([arg, "libdpdk"])
+            .args([arg, "libdpdk", "libmlx5", "libibverbs"])
             .output()
             .expect("QUINN_BUILD_DPDK: pkg-config is not installed");
         assert!(
             out.status.success(),
-            "QUINN_BUILD_DPDK: pkg-config cannot find libdpdk: {}",
+            "QUINN_BUILD_DPDK: pkg-config cannot find libdpdk or libmlx5: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8(out.stdout)
@@ -39,7 +39,9 @@ fn build_dpdk_shim() {
             .collect()
     };
     let mut build = cc::Build::new();
-    build.file("dpdk/shim.c").warnings(false);
+    build
+        .files(["dpdk/shim.c", "dpdk/engine.c"])
+        .warnings(false);
     for flag in flags("--cflags") {
         build.flag(&flag);
     }

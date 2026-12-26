@@ -730,7 +730,7 @@ impl Connection {
         id: StreamId,
         buf: &mut Vec<u8>,
     ) -> Vec<std::ops::Range<usize>> {
-        self.offload_build_packets(now, id, buf, true)
+        self.offload_build_packets(now, id, buf, true, 0..0)
             .into_iter()
             .map(|p| p.datagram)
             .collect()
@@ -739,7 +739,10 @@ impl Connection {
     /// As [`offload_build`](Self::offload_build), but stops before packet and header
     /// protection, so that the caller can seal the packets elsewhere, such as on a crypto engine
     ///
-    /// Each datagram ends in room for the AEAD tag. The caller must seal its payload under the
+    /// Each datagram ends in room for the AEAD tag, and has at least 19 bytes of payload before
+    /// it. AES-GCM encrypts in counter mode, so those, the packet number and the keys already
+    /// give the header protection mask, and the caller can protect a copy of the header before
+    /// it has the packet sealed. The caller must seal its payload under the
     /// 1-RTT key of the packet's key phase, with the header as associated data and the nonce
     /// from the packet number (RFC 9001 5.3), then apply header protection (RFC 9001 5.4,
     /// the packet number's length is in the first byte's low two bits), then send them all as
@@ -752,7 +755,27 @@ impl Connection {
         id: StreamId,
         buf: &mut Vec<u8>,
     ) -> Vec<UnsealedPacket> {
-        self.offload_build_packets(now, id, buf, false)
+        self.offload_build_packets(now, id, buf, false, 0..0)
+    }
+
+    /// As [`offload_build_unsealed`](Self::offload_build_unsealed), but does not copy the data
+    /// in the range `shared` of the stream, which the caller has in a place it can seal from
+    ///
+    /// [`UnsealedPacket::left_out`] says what each datagram lacks. A few bytes of `shared` at
+    /// the end of a packet are copied all the same.
+    pub fn offload_build_shared(
+        &mut self,
+        now: Instant,
+        id: StreamId,
+        buf: &mut Vec<u8>,
+        shared: std::ops::Range<u64>,
+    ) -> Vec<UnsealedPacket> {
+        self.offload_build_packets(now, id, buf, false, shared)
+    }
+
+    /// The offset in stream `id` that the next data written to it gets
+    pub fn written(&self, id: StreamId) -> u64 {
+        self.streams.written(id)
     }
 
     /// The ECN codepoint to send [`offload_build`](Self::offload_build)'s datagrams with, as
@@ -773,6 +796,7 @@ impl Connection {
         id: StreamId,
         buf: &mut Vec<u8>,
         seal: bool,
+        shared: std::ops::Range<u64>,
     ) -> Vec<UnsealedPacket> {
         let mut packets = Vec::new();
         if !self.state.is_established()
@@ -801,12 +825,16 @@ impl Connection {
                 break;
             };
             builder.seal = seal;
+            if !seal {
+                // Up to 3 bytes that the header protection sample skips, and its 16
+                builder.min_size = builder.min_size.max(buf.len() + 19);
+            }
             // Read after `PacketBuilder::new`, which can start a key update
             let (key_phase, key_updates) = (self.key_phase, self.key_updates);
             let header_len = builder.partial_encode.header_len;
-            let meta = self
+            let (meta, left_out) = self
                 .streams
-                .write_offload_frame(id, buf, builder.max_size)
+                .write_offload_frame(id, buf, builder.max_size, &shared)
                 .expect("the stream has unsent data");
             self.stats.frame_tx.stream += 1;
             let mut sent = SentFrames::default();
@@ -823,6 +851,7 @@ impl Connection {
                 number,
                 key_phase,
                 key_updates,
+                left_out,
             });
         }
         packets
@@ -4754,6 +4783,9 @@ pub struct UnsealedPacket {
     pub key_phase: bool,
     /// The key updates before it, which name that phase for [`Connection::sealing_keys`]
     pub key_updates: u64,
+    /// The range of the stream that belongs right before the tag, where the datagram has zeros
+    /// ([`Connection::offload_build_shared`])
+    pub left_out: std::ops::Range<u64>,
 }
 
 #[derive(Default)]

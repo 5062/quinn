@@ -493,12 +493,32 @@ fn sealing_keys_match_this_stacks() {
         let (client_ch, server_ch) = pair.connect_with(ClientConfig::new(Arc::new(client)));
         for updates in 0..3 {
             let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
-            pair.server_send(server_ch, s).write(&[7; 3000]).unwrap();
-            let now = pair.time;
-            let conn = pair.server_conn_mut(server_ch);
             let mut buf = Vec::new();
-            let packets = conn.offload_build_unsealed(now, s, &mut buf);
-            assert!(!packets.is_empty());
+            let mut packets = Vec::new();
+            // The second write is shorter than a packet's payload may be
+            for data in [&[7; 3000][..], &[8]] {
+                let (own, shared) = data.split_at(data.len().min(10));
+                let mut chunks = [own, shared].map(Bytes::copy_from_slice);
+                pair.server_send(server_ch, s)
+                    .write_chunks(&mut chunks)
+                    .unwrap();
+                let now = pair.time;
+                let conn = pair.server_conn_mut(server_ch);
+                let end = conn.written(s);
+                let shared = end - shared.len() as u64..end;
+                let built = conn.offload_build_shared(now, s, &mut buf, shared);
+                for packet in &built {
+                    let end = packet.datagram.end - 16;
+                    let left_out = (packet.left_out.end - packet.left_out.start) as usize;
+                    assert_eq!(left_out > 0, data.len() > 1);
+                    let gap = &mut buf[end - left_out..end];
+                    assert!(gap.iter().all(|b| *b == 0));
+                    gap.fill(7);
+                    assert!(end - packet.datagram.start - packet.header_len >= 19);
+                }
+                packets.extend(built);
+            }
+            let conn = pair.server_conn_mut(server_ch);
             let mut expected = buf.clone();
             for packet in &packets {
                 assert_eq!(packet.key_updates, updates);

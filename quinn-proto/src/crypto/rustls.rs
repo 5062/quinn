@@ -187,15 +187,15 @@ impl crypto::Session for TlsSession {
         let mut prk = hkdf::Prk::new_less_safe(hash, secret);
         let len = header.key_len();
         // Header protection keeps its key across updates (RFC 9001 6.1)
-        let mask =
-            aead::quic::HeaderProtectionKey::new(header, &expand_label(&prk, "quic hp", len))
-                .ok()?;
+        let header_key = expand_label(&prk, "quic hp", len);
+        let mask = aead::quic::HeaderProtectionKey::new(header, &header_key).ok()?;
         for _ in 0..updates {
             let next = expand_label(&prk, "quic ku", secret.len());
             prk = hkdf::Prk::new_less_safe(hash, &next);
         }
         Some(SealingKeys {
             key: expand_label(&prk, "quic key", len),
+            header_key,
             iv: expand_label(&prk, "quic iv", 12).try_into().ok()?,
             mask: Box::new(move |sample| mask.new_mask(sample).expect("a 16-byte sample")),
         })

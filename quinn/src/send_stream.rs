@@ -153,13 +153,21 @@ impl SendStream {
         if let Some(ref x) = conn.error {
             return Err(WriteError::ConnectionLost(x.clone()));
         }
+        let last = bufs.last().filter(|_| conn.takes_payload());
+        let mut payload = last.cloned().unwrap_or_default();
         let written = match conn.inner.send_stream(self.stream).write_chunks(bufs) {
             Ok(written) => written,
             Err(Blocked) => Written::default(),
             Err(Stopped(error_code)) => return Err(WriteError::Stopped(error_code)),
             Err(ClosedStream) => return Err(WriteError::ClosedStream),
         };
-        conn.send_now(self.stream);
+        // Flow control may have taken only its start, or none of it
+        payload.truncate(
+            payload
+                .len()
+                .saturating_sub(bufs.last().map_or(0, Bytes::len)),
+        );
+        conn.send_now(self.stream, payload);
         Ok(written)
     }
 

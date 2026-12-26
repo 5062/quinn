@@ -1160,7 +1160,11 @@ impl State {
     /// Holding the lock across the sends keeps these packets ahead of anything `poll_transmit`
     /// gives afterwards, as `offload_build` requires, on this host at least: another thread's
     /// transmit queue can still put a later packet on the wire first.
-    pub(crate) fn send_now(&mut self, id: StreamId) {
+    ///
+    /// `payload` is data at the end of what was written last, which other connections may get
+    /// too, for a socket that need not copy it for each.
+    #[cfg_attr(not(quinn_dpdk), allow(unused_variables))]
+    pub(crate) fn send_now(&mut self, id: StreamId, payload: Bytes) {
         thread_local! {
             static BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -1168,7 +1172,7 @@ impl State {
         BUFFER.with_borrow_mut(|buf| {
             buf.clear();
             #[cfg(quinn_dpdk)]
-            if self.send_on_engine(now, id, buf) {
+            if self.send_on_engine(now, id, buf, payload) {
                 return;
             }
             let datagrams = self.inner.offload_build(now, id, buf);
@@ -1229,7 +1233,13 @@ impl State {
     /// [`send_now`](Self::send_now) with the socket's crypto device sealing the packets, or
     /// `false`, having built nothing, if this connection seals in software
     #[cfg(quinn_dpdk)]
-    fn send_on_engine(&mut self, now: Instant, id: StreamId, buf: &mut Vec<u8>) -> bool {
+    fn send_on_engine(
+        &mut self,
+        now: Instant,
+        id: StreamId,
+        buf: &mut Vec<u8>,
+        payload: Bytes,
+    ) -> bool {
         // Giving the device a key costs as much as sealing tens of packets in software. The
         // first key lasts under 1,000 packets, so only a connection past it gets one.
         let updates = self.inner.key_updates();
@@ -1237,10 +1247,17 @@ impl State {
         let Some(socket) = socket.dpdk().filter(|s| updates > 0 && s.has_engine()) else {
             return false;
         };
-        if self.engine_key(updates).is_none_or(|key| key.refused()) {
-            return false;
+        match self.engine_key(updates) {
+            Some(key) if !key.refused() => key.prefetch(),
+            _ => return false,
         }
-        let packets = self.inner.offload_build_unsealed(now, id, buf);
+        let shared = crate::runtime::dpdk::Shared {
+            offset: self.inner.written(id) - payload.len() as u64,
+            data: payload,
+        };
+        let packets = self
+            .inner
+            .offload_build_shared(now, id, buf, shared.range());
         let trace = self.inner.take_quic_trace_pending();
         let ecn = self.inner.offload_ecn().map(udp_ecn);
         let destination = self.inner.remote_address();
@@ -1253,14 +1270,24 @@ impl State {
             let mut ok = true;
             for (run, key) in &runs {
                 // As in `send_now`, what is not sent is left to loss recovery
-                ok &= key
-                    .as_ref()
-                    .is_some_and(|key| socket.seal(destination, ecn, buf, run, key).is_ok());
+                ok &= key.as_ref().is_some_and(|key| {
+                    socket
+                        .seal(destination, ecn, buf, &shared, run, key)
+                        .is_ok()
+                });
             }
             ok
         });
         end_quic_trace_send(trace, sent, ok);
         true
+    }
+
+    /// Whether [`send_now`](Self::send_now) can use the payload it is given
+    pub(crate) fn takes_payload(&self) -> bool {
+        #[cfg(quinn_dpdk)]
+        return self.socket.dpdk().is_some_and(|s| s.takes_shared());
+        #[cfg(not(quinn_dpdk))]
+        false
     }
 
     /// The crypto device's key for packets built after `updates` key updates

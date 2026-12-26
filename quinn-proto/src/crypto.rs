@@ -125,6 +125,8 @@ pub struct SealingKeys {
     pub key: Vec<u8>,
     /// The packet protection IV
     pub iv: [u8; 12],
+    /// The header protection key, as long as `key`
+    pub header_key: Vec<u8>,
     /// The header protection mask for a ciphertext sample
     pub(crate) mask: Box<HeaderMask>,
 }
