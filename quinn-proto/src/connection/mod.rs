@@ -166,6 +166,8 @@ pub struct Connection {
     /// Set if 0-RTT is supported, then cleared when no longer needed.
     zero_rtt_crypto: Option<ZeroRttCrypto>,
     key_phase: bool,
+    /// Key updates so far, whose parity is `key_phase`
+    key_updates: u64,
     /// How many packets are in the current key phase. Used only for `Data` space.
     key_phase_size: u64,
     /// Transport parameters set by the peer
@@ -327,6 +329,7 @@ impl Connection {
             zero_rtt_enabled: false,
             zero_rtt_crypto: None,
             key_phase: false,
+            key_updates: 0,
             // A small initial key phase size ensures peers that don't handle key updates correctly
             // fail sooner rather than later. It's okay for both peers to do this, as the first one
             // to perform an update will reset the other's key phase size in `update_keys`, and a
@@ -740,9 +743,9 @@ impl Connection {
     /// 1-RTT key of the packet's key phase, with the header as associated data and the nonce
     /// from the packet number (RFC 9001 5.3), then apply header protection (RFC 9001 5.4,
     /// the packet number's length is in the first byte's low two bits), then send them all as
-    /// `offload_build` says. quinn-proto never hands out its keys: the caller derives them
-    /// from the TLS traffic secret, and the next phase's when the key phase flips, which
-    /// happens here when this stack updates the keys and after the peer has.
+    /// `offload_build` says. The caller derives the keys from the TLS traffic secret, or takes
+    /// them from [`sealing_keys`](Self::sealing_keys), and the next phase's when the key phase
+    /// flips, which happens here when this stack updates the keys and after the peer has.
     pub fn offload_build_unsealed(
         &mut self,
         now: Instant,
@@ -799,7 +802,7 @@ impl Connection {
             };
             builder.seal = seal;
             // Read after `PacketBuilder::new`, which can start a key update
-            let key_phase = self.key_phase;
+            let (key_phase, key_updates) = (self.key_phase, self.key_updates);
             let header_len = builder.partial_encode.header_len;
             let meta = self
                 .streams
@@ -819,9 +822,23 @@ impl Connection {
                 header_len,
                 number,
                 key_phase,
+                key_updates,
             });
         }
         packets
+    }
+
+    /// How many times this connection's 1-RTT keys were updated, by either side
+    pub fn key_updates(&self) -> u64 {
+        self.key_updates
+    }
+
+    /// The keys that seal packets [`offload_build_unsealed`](Self::offload_build_unsealed)
+    /// built after `updates` key updates, or `None` unless the session kept its secret
+    /// ([`keep_traffic_secrets`](crate::crypto::rustls::keep_traffic_secrets)) and negotiated
+    /// AES-GCM
+    pub fn sealing_keys(&self, updates: u64) -> Option<crate::crypto::SealingKeys> {
+        self.crypto.sealing_keys(updates)
     }
 
     /// Seals and header-protects `packet` in `buf` with this connection's current 1-RTT keys,
@@ -4231,6 +4248,7 @@ impl Connection {
             update_unacked: remote,
         });
         self.key_phase = !self.key_phase;
+        self.key_updates += 1;
     }
 
     fn peer_supports_ack_frequency(&self) -> bool {
@@ -4734,6 +4752,8 @@ pub struct UnsealedPacket {
     pub number: u64,
     /// The key phase bit of its header: it must be sealed under that phase's 1-RTT key
     pub key_phase: bool,
+    /// The key updates before it, which name that phase for [`Connection::sealing_keys`]
+    pub key_updates: u64,
 }
 
 #[derive(Default)]

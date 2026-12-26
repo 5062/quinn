@@ -1,10 +1,18 @@
-use std::{any::Any, io, str, sync::Arc};
+use std::{
+    any::Any,
+    cell::RefCell,
+    io, str,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 #[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
-use aws_lc_rs::aead;
+use aws_lc_rs::{aead, hkdf};
 use bytes::BytesMut;
 #[cfg(feature = "ring")]
-use ring::aead;
+use ring::{aead, hkdf};
 pub use rustls::Error;
 #[cfg(feature = "__rustls-post-quantum-test")]
 use rustls::NamedGroup;
@@ -20,7 +28,8 @@ use rustls_platform_verifier::BuilderVerifierExt;
 use crate::{
     ConnectError, ConnectionId, Side, TransportError, TransportErrorCode,
     crypto::{
-        self, CryptoError, ExportKeyingMaterialError, HeaderKey, KeyPair, Keys, UnsupportedVersion,
+        self, CryptoError, ExportKeyingMaterialError, HeaderKey, KeyPair, Keys, SealingKeys,
+        UnsupportedVersion,
     },
     transport_parameters::TransportParameters,
 };
@@ -34,8 +43,73 @@ impl From<Side> for rustls::Side {
     }
 }
 
+static KEEP_TRAFFIC_SECRETS: AtomicBool = AtomicBool::new(false);
+
+/// Has server sessions that start from now on keep their traffic secret, so that
+/// [`Connection::sealing_keys`](crate::Connection::sealing_keys) can give their keys
+pub fn keep_traffic_secrets() {
+    KEEP_TRAFFIC_SECRETS.store(true, Ordering::Relaxed);
+}
+
+const TRAFFIC_SECRET: &str = "SERVER_TRAFFIC_SECRET_0";
+
+thread_local! {
+    /// The secret rustls just derived, for the session that called it on this thread
+    static DERIVED: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+}
+
+/// Takes the server's traffic secret from rustls, which gives it out only to a key log, and
+/// passes everything on to the configured log
+#[derive(Debug)]
+struct KeepSecret(Arc<dyn rustls::KeyLog>);
+
+impl rustls::KeyLog for KeepSecret {
+    fn log(&self, label: &str, client_random: &[u8], secret: &[u8]) {
+        if label == TRAFFIC_SECRET && KEEP_TRAFFIC_SECRETS.load(Ordering::Relaxed) {
+            DERIVED.set(Some(secret.to_vec()));
+        }
+        if self.0.will_log(label) {
+            self.0.log(label, client_random, secret);
+        }
+    }
+
+    fn will_log(&self, label: &str) -> bool {
+        label == TRAFFIC_SECRET && KEEP_TRAFFIC_SECRETS.load(Ordering::Relaxed)
+            || self.0.will_log(label)
+    }
+}
+
+fn keep_secret(mut config: rustls::ServerConfig) -> Arc<rustls::ServerConfig> {
+    config.key_log = Arc::new(KeepSecret(config.key_log));
+    Arc::new(config)
+}
+
+/// HKDF-Expand-Label of TLS 1.3 with an empty context (RFC 8446 7.1)
+fn expand_label(secret: &hkdf::Prk, label: &str, len: usize) -> Vec<u8> {
+    struct Len(usize);
+    impl hkdf::KeyType for Len {
+        fn len(&self) -> usize {
+            self.0
+        }
+    }
+    let label = [b"tls13 ", label.as_bytes()].concat();
+    let info = [
+        &(len as u16).to_be_bytes()[..],
+        &[label.len() as u8],
+        &label,
+        &[0],
+    ];
+    let mut out = vec![0; len];
+    // Fails only for lengths past 255 hashes
+    let okm = secret.expand(&info, Len(len)).unwrap();
+    okm.fill(&mut out).unwrap();
+    out
+}
+
 /// A rustls TLS session
 pub struct TlsSession {
+    /// The server's first traffic secret, if [`keep_traffic_secrets`] asked for it
+    traffic_secret: Option<Vec<u8>>,
     version: Version,
     got_handshake_data: bool,
     next_secrets: Option<Secrets>,
@@ -103,8 +177,36 @@ impl crypto::Session for TlsSession {
         self.inner.is_handshaking()
     }
 
+    fn sealing_keys(&self, updates: u64) -> Option<SealingKeys> {
+        let secret = self.traffic_secret.as_ref()?;
+        let (hash, header) = match self.inner.negotiated_cipher_suite()?.suite() {
+            CipherSuite::TLS13_AES_128_GCM_SHA256 => (hkdf::HKDF_SHA256, &aead::quic::AES_128),
+            CipherSuite::TLS13_AES_256_GCM_SHA384 => (hkdf::HKDF_SHA384, &aead::quic::AES_256),
+            _ => return None,
+        };
+        let mut prk = hkdf::Prk::new_less_safe(hash, secret);
+        let len = header.key_len();
+        // Header protection keeps its key across updates (RFC 9001 6.1)
+        let mask =
+            aead::quic::HeaderProtectionKey::new(header, &expand_label(&prk, "quic hp", len))
+                .ok()?;
+        for _ in 0..updates {
+            let next = expand_label(&prk, "quic ku", secret.len());
+            prk = hkdf::Prk::new_less_safe(hash, &next);
+        }
+        Some(SealingKeys {
+            key: expand_label(&prk, "quic key", len),
+            iv: expand_label(&prk, "quic iv", 12).try_into().ok()?,
+            mask: Box::new(move |sample| mask.new_mask(sample).expect("a 16-byte sample")),
+        })
+    }
+
     fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
-        self.inner.read_hs(buf).map_err(|e| {
+        let read = self.inner.read_hs(buf);
+        if let Some(secret) = DERIVED.take() {
+            self.traffic_secret = Some(secret);
+        }
+        read.map_err(|e| {
             if let Some(alert) = self.inner.alert() {
                 TransportError {
                     code: TransportErrorCode::crypto(alert.into()),
@@ -365,6 +467,7 @@ impl crypto::ClientConfig for QuicClientConfig {
             version,
             got_handshake_data: false,
             next_secrets: None,
+            traffic_secret: None,
             inner: rustls::quic::Connection::Client(
                 rustls::quic::ClientConnection::new(
                     self.inner.clone(),
@@ -452,7 +555,7 @@ impl QuicServerConfig {
             // We're confident that the *ring* default provider contains TLS13_AES_128_GCM_SHA256
             initial: initial_suite_from_provider(inner.crypto_provider())
                 .expect("no initial cipher suite found"),
-            inner: Arc::new(inner),
+            inner: keep_secret(inner),
         })
     }
 
@@ -504,7 +607,7 @@ impl TryFrom<Arc<rustls::ServerConfig>> for QuicServerConfig {
         Ok(Self {
             initial: initial_suite_from_provider(inner.crypto_provider())
                 .ok_or(NoInitialCipherSuite { specific: false })?,
-            inner,
+            inner: keep_secret(Arc::unwrap_or_clone(inner)),
         })
     }
 }
@@ -521,6 +624,7 @@ impl crypto::ServerConfig for QuicServerConfig {
             version,
             got_handshake_data: false,
             next_secrets: None,
+            traffic_secret: None,
             inner: rustls::quic::Connection::Server(
                 rustls::quic::ServerConnection::new(self.inner.clone(), version, to_vec(params))
                     .unwrap(),

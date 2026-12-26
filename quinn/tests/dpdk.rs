@@ -24,6 +24,8 @@ async fn echo_over_ring_pair() {
         "-m",
         "256",
         "--no-pci",
+        // Stands in for a NIC's crypto engine
+        "--vdev=crypto_openssl",
         "--in-memory",
         "--no-telemetry",
         "-l",
@@ -76,6 +78,8 @@ async fn echo_over_ring_pair() {
     .unwrap();
     client.set_default_client_config(client_config);
 
+    sends_through_the_engine(&server, &client, &server_device).await;
+
     let echo = tokio::spawn(async move {
         let conn = server.accept().await.unwrap().await.unwrap();
         let (mut send, mut recv) = conn.accept_bi().await.unwrap();
@@ -99,6 +103,41 @@ async fn echo_over_ring_pair() {
     assert!(echoed == data, "echo differs from what was sent");
     conn.close(0u32.into(), b"done");
     echo.await.unwrap();
+}
+
+/// A thread outside the runtime sends a stream with `write_chunks_now`, which seals on the crypto
+/// device once the connection has updated its keys, and the peer opens every packet.
+async fn sends_through_the_engine(server: &Endpoint, client: &Endpoint, device: &dpdk::Device) {
+    let address = server.local_addr().unwrap();
+    let (sender, receiver) = tokio::join!(
+        async { server.accept().await.unwrap().await.unwrap() },
+        async { client.connect(address, "localhost").unwrap().await.unwrap() }
+    );
+    // The first keys last 10 to 1,000 packets, so most of this goes under later ones
+    let data: Vec<u8> = (0..8 << 20).map(|i: u32| (i % 251) as u8).collect();
+    let payload = bytes::Bytes::from(data.clone());
+    let mut send = sender.open_uni().await.unwrap();
+    let thread = std::thread::spawn(move || {
+        for object in (0..payload.len()).step_by(16 << 10) {
+            let mut rest = [payload.slice(object..object + (16 << 10))];
+            while !rest[0].is_empty() {
+                if send.write_chunks_now(&mut rest).unwrap().bytes == 0 {
+                    std::thread::sleep(Duration::from_millis(1)); // flow control
+                }
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        send.finish().unwrap();
+        sender
+    });
+    let mut recv = receiver.accept_uni().await.unwrap();
+    assert!(recv.read_to_end(usize::MAX).await.unwrap() == data);
+    let sender = thread.join().unwrap();
+    let sent = sender.stats().udp_tx.datagrams;
+    let sealed = device.engine_sealed();
+    assert!(sealed > sent / 2, "the engine sealed {sealed} of {sent}");
+    // A packet that passed those on the engine would have made some look lost
+    assert_eq!(sender.stats().path.lost_packets, 0, "of {sent} sent");
 }
 
 /// An endpoint answers `BURST` datagrams while its runtime's only worker is blocked, or with

@@ -76,6 +76,12 @@ pub trait Session: Send + Sync + 'static {
     /// Compute keys for the next key update
     fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn PacketKey>>>;
 
+    /// The keys that protect this side's 1-RTT packets after `updates` key updates, to seal
+    /// them outside quinn-proto, or `None` if the session cannot give them
+    fn sealing_keys(&self, _updates: u64) -> Option<SealingKeys> {
+        None
+    }
+
     /// Verify the integrity of a retry packet
     fn is_valid_retry(&self, orig_dst_cid: &ConnectionId, header: &[u8], payload: &[u8]) -> bool;
 
@@ -107,6 +113,43 @@ pub struct Keys {
     pub header: KeyPair<Box<dyn HeaderKey>>,
     /// Packet protection keys
     pub packet: KeyPair<Box<dyn PacketKey>>,
+}
+
+/// Gives the header protection mask for a ciphertext sample
+type HeaderMask = dyn Fn(&[u8]) -> [u8; 5] + Send + Sync;
+
+/// One key phase's raw AES-GCM keys, for a caller that seals 1-RTT packets itself, such as on a
+/// crypto engine ([`Connection::offload_build_unsealed`](crate::Connection::offload_build_unsealed))
+pub struct SealingKeys {
+    /// The packet protection key: 16 bytes for AES-128-GCM, 32 for AES-256-GCM
+    pub key: Vec<u8>,
+    /// The packet protection IV
+    pub iv: [u8; 12],
+    /// The header protection mask for a ciphertext sample
+    pub(crate) mask: Box<HeaderMask>,
+}
+
+impl SealingKeys {
+    /// The AEAD nonce of packet `number`
+    pub fn nonce(&self, number: u64) -> [u8; 12] {
+        let mut nonce = self.iv;
+        for (n, b) in nonce[4..].iter_mut().zip(number.to_be_bytes()) {
+            *n ^= b;
+        }
+        nonce
+    }
+
+    /// Protects the header of a sealed short-header packet, `header_len` bytes long with its
+    /// packet number
+    pub fn protect_header(&self, packet: &mut [u8], header_len: usize) {
+        let number_len = usize::from(packet[0] & 0x03) + 1;
+        let start = header_len - number_len;
+        let mask = (self.mask)(&packet[start + 4..start + 20]);
+        packet[0] ^= mask[0] & 0x1f;
+        for (byte, mask) in packet[start..header_len].iter_mut().zip(&mask[1..]) {
+            *byte ^= mask;
+        }
+    }
 }
 
 /// Client-side configuration for the crypto protocol

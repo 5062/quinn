@@ -945,6 +945,8 @@ impl ConnectionRef {
                 runtime,
                 send_buffer: Vec::new(),
                 buffered_transmit: None,
+                #[cfg(quinn_dpdk)]
+                engine_key: None,
             }),
             shared: Shared::default(),
             quic_trace_connection_id,
@@ -1061,6 +1063,10 @@ pub(crate) struct State {
     /// We buffer a transmit when the underlying I/O would block, with the traced packets it
     /// carries, which end when a send finally accepts it
     buffered_transmit: Option<(proto::Transmit, quic_trace::PendingSend)>,
+    /// The 1-RTT key on the crypto device, and the key updates before it, or `None` in its
+    /// place if the session gives no key for one
+    #[cfg(quinn_dpdk)]
+    engine_key: Option<(u64, Option<Arc<crate::runtime::dpdk::EngineKey>>)>,
 }
 
 impl State {
@@ -1100,6 +1106,13 @@ impl State {
                 // Retry after a future wakeup
                 self.buffered_transmit = Some((t, trace));
                 return Ok(false);
+            }
+
+            // A packet that passed those the crypto device still has would make its
+            // acknowledgement call them lost
+            #[cfg(quinn_dpdk)]
+            if let (Some(socket), Some((_, Some(key)))) = (self.socket.dpdk(), &self.engine_key) {
+                socket.finish_seals(key);
             }
 
             let len = t.size;
@@ -1154,6 +1167,10 @@ impl State {
         let now = self.runtime.now();
         BUFFER.with_borrow_mut(|buf| {
             buf.clear();
+            #[cfg(quinn_dpdk)]
+            if self.send_on_engine(now, id, buf) {
+                return;
+            }
             let datagrams = self.inner.offload_build(now, id, buf);
             let trace = self.inner.take_quic_trace_pending();
             let (max, ecn) = (
@@ -1207,6 +1224,58 @@ impl State {
         {
             self.wake();
         }
+    }
+
+    /// [`send_now`](Self::send_now) with the socket's crypto device sealing the packets, or
+    /// `false`, having built nothing, if this connection seals in software
+    #[cfg(quinn_dpdk)]
+    fn send_on_engine(&mut self, now: Instant, id: StreamId, buf: &mut Vec<u8>) -> bool {
+        // Giving the device a key costs as much as sealing tens of packets in software. The
+        // first key lasts under 1,000 packets, so only a connection past it gets one.
+        let updates = self.inner.key_updates();
+        let socket = self.socket.clone();
+        let Some(socket) = socket.dpdk().filter(|s| updates > 0 && s.has_engine()) else {
+            return false;
+        };
+        if self.engine_key(updates).is_none_or(|key| key.refused()) {
+            return false;
+        }
+        let packets = self.inner.offload_build_unsealed(now, id, buf);
+        let trace = self.inner.take_quic_trace_pending();
+        let ecn = self.inner.offload_ecn().map(udp_ecn);
+        let destination = self.inner.remote_address();
+        // Building can itself update the keys
+        let runs: Vec<_> = packets
+            .chunk_by(|a, b| a.key_updates == b.key_updates)
+            .map(|run| (run, self.engine_key(run[0].key_updates)))
+            .collect();
+        let (ok, sent) = udp::quic_trace_send(Some(self.inner.quic_trace_connection_id()), || {
+            let mut ok = true;
+            for (run, key) in &runs {
+                // As in `send_now`, what is not sent is left to loss recovery
+                ok &= key
+                    .as_ref()
+                    .is_some_and(|key| socket.seal(destination, ecn, buf, run, key).is_ok());
+            }
+            ok
+        });
+        end_quic_trace_send(trace, sent, ok);
+        true
+    }
+
+    /// The crypto device's key for packets built after `updates` key updates
+    #[cfg(quinn_dpdk)]
+    fn engine_key(&mut self, updates: u64) -> Option<Arc<crate::runtime::dpdk::EngineKey>> {
+        if self
+            .engine_key
+            .as_ref()
+            .is_none_or(|(of, _)| *of != updates)
+        {
+            let keys = self.inner.sealing_keys(updates);
+            let key = keys.map(|keys| Arc::new(crate::runtime::dpdk::EngineKey::new(keys)));
+            self.engine_key = Some((updates, key));
+        }
+        self.engine_key.as_ref()?.1.clone()
     }
 
     fn forward_endpoint_events(&mut self) {

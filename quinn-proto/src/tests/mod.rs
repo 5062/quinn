@@ -7,12 +7,12 @@ use std::{
 
 use assert_matches::assert_matches;
 #[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
-use aws_lc_rs::hmac;
+use aws_lc_rs::{aead, hmac};
 use bytes::{Bytes, BytesMut};
 use hex_literal::hex;
 use rand::Rng;
 #[cfg(feature = "ring")]
-use ring::hmac;
+use ring::{aead, hmac};
 #[cfg(all(feature = "rustls-aws-lc-rs", not(feature = "rustls-ring")))]
 use rustls::crypto::aws_lc_rs::default_provider;
 #[cfg(feature = "rustls-ring")]
@@ -464,6 +464,75 @@ fn offload_build_delivers() {
         let (last, full) = sizes.split_last().unwrap();
         assert!(full.iter().all(|&size| size == mtu), "{sizes:?}");
         assert!(*last <= mtu);
+    }
+}
+
+/// A caller that seals under `sealing_keys` gets the packets this stack seals itself, before and
+/// after key updates, with either AES-GCM suite.
+#[test]
+fn sealing_keys_match_this_stacks() {
+    let _guard = subscribe();
+    crypto::rustls::keep_traffic_secrets();
+    for (suite, len) in [
+        (rustls::CipherSuite::TLS13_AES_128_GCM_SHA256, 16),
+        (rustls::CipherSuite::TLS13_AES_256_GCM_SHA384, 32),
+    ] {
+        // The suite the client wants first is the one the server takes
+        let mut provider = default_provider();
+        provider.cipher_suites.sort_by_key(|s| s.suite() != suite);
+        let mut roots = RootCertStore::empty();
+        roots.add(CERTIFIED_KEY.cert.der().clone()).unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let client = crypto::rustls::QuicClientConfig::try_from(client).unwrap();
+
+        let mut pair = Pair::default();
+        let (client_ch, server_ch) = pair.connect_with(ClientConfig::new(Arc::new(client)));
+        for updates in 0..3 {
+            let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+            pair.server_send(server_ch, s).write(&[7; 3000]).unwrap();
+            let now = pair.time;
+            let conn = pair.server_conn_mut(server_ch);
+            let mut buf = Vec::new();
+            let packets = conn.offload_build_unsealed(now, s, &mut buf);
+            assert!(!packets.is_empty());
+            let mut expected = buf.clone();
+            for packet in &packets {
+                assert_eq!(packet.key_updates, updates);
+                conn.seal_unsealed(packet, &mut expected);
+                let keys = conn.sealing_keys(updates).unwrap();
+                assert_eq!(keys.key.len(), len);
+                let datagram = &mut buf[packet.datagram.clone()];
+                let (header, payload) = datagram.split_at_mut(packet.header_len);
+                let (payload, tag) = payload.split_at_mut(payload.len() - 16);
+                let algorithm = [&aead::AES_128_GCM, &aead::AES_256_GCM][(len == 32) as usize];
+                let sealed =
+                    aead::LessSafeKey::new(aead::UnboundKey::new(algorithm, &keys.key).unwrap())
+                        .seal_in_place_separate_tag(
+                            aead::Nonce::assume_unique_for_key(keys.nonce(packet.number)),
+                            aead::Aad::from(&*header),
+                            payload,
+                        )
+                        .unwrap();
+                tag.copy_from_slice(sealed.as_ref());
+                keys.protect_header(datagram, packet.header_len);
+            }
+            assert!(buf == expected, "{suite:?} after {updates} updates");
+            for packet in packets {
+                let at = pair.time + pair.latency;
+                let datagram = buf[packet.datagram].into();
+                pair.client.inbound.push_back((at, None, datagram));
+            }
+            pair.drive();
+            assert_matches!(pair.client_streams(client_ch).accept(Dir::Uni), Some(stream) if stream == s);
+            // The keys before the last update must be gone before the next
+            pair.time += Duration::from_secs(5);
+            pair.drive();
+            pair.server_conn_mut(server_ch).force_key_update();
+        }
     }
 }
 

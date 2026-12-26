@@ -65,6 +65,12 @@ pub trait AsyncUdpSocket: Send + Sync + Debug + 'static {
         Some(crate::RECV_TIME_BOUND)
     }
 
+    /// This socket as a DPDK one, which can send packets a crypto device seals
+    #[cfg(quinn_dpdk)]
+    fn dpdk(&self) -> Option<&dpdk::DpdkSocket> {
+        None
+    }
+
     /// Receive UDP datagrams, or register to be woken if receiving may succeed in the future
     fn poll_recv(
         &self,
