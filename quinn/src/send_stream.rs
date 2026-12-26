@@ -146,6 +146,8 @@ impl SendStream {
     pub fn write_chunks_now(&mut self, bufs: &mut [Bytes]) -> Result<Written, WriteError> {
         use proto::WriteError::*;
         let mut conn = self.conn.state.lock("SendStream::write_chunks_now");
+        // Before the write, since they can open the congestion window
+        conn.handle_waiting(&self.conn.shared);
         if self.is_0rtt {
             conn.check_0rtt()
                 .map_err(|()| WriteError::ZeroRttRejected)?;

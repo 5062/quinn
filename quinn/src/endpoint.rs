@@ -37,7 +37,9 @@ use udp::{BATCH_SIZE, RecvMeta};
 
 use crate::{
     ConnectionEvent, EndpointConfig, IO_LOOP_BOUND, RECV_TIME_BOUND, VarInt,
-    connection::Connecting, incoming::Incoming, work_limiter::WorkLimiter,
+    connection::{Connecting, Waiting},
+    incoming::Incoming,
+    work_limiter::WorkLimiter,
 };
 
 /// A QUIC endpoint.
@@ -267,7 +269,7 @@ impl Endpoint {
         // Update connection socket references
         for sender in inner.recv_state.connections.senders.values() {
             // Ignoring errors from dropped connections
-            let _ = sender.send(ConnectionEvent::Rebind(inner.socket.clone()));
+            sender.send(ConnectionEvent::Rebind(inner.socket.clone()));
         }
         if let Some(driver) = inner.driver.take() {
             // Ensure the driver can register for wake-ups from the new socket
@@ -310,7 +312,7 @@ impl Endpoint {
         endpoint.recv_state.connections.close = Some((error_code, reason.clone()));
         for sender in endpoint.recv_state.connections.senders.values() {
             // Ignoring errors from dropped connections
-            let _ = sender.send(ConnectionEvent::Close {
+            sender.send(ConnectionEvent::Close {
                 error_code,
                 reason: reason.clone(),
             });
@@ -551,8 +553,7 @@ impl State {
                 continue;
             };
             // Ignoring errors from dropped connections that haven't yet been cleaned up
-            let _ = self
-                .recv_state
+            self.recv_state
                 .connections
                 .senders
                 .get_mut(&ch)
@@ -608,11 +609,30 @@ fn proto_ecn(ecn: udp::EcnCodepoint) -> proto::EcnCodepoint {
 #[derive(Debug)]
 struct ConnectionSet {
     /// Senders for communicating with the endpoint's connections
-    senders: FxHashMap<ConnectionHandle, mpsc::UnboundedSender<ConnectionEvent>>,
+    senders: FxHashMap<ConnectionHandle, Peer>,
     /// Stored to give out clones to new ConnectionInners
     sender: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
     /// Set if the endpoint has been manually closed
     close: Option<(VarInt, Bytes)>,
+}
+
+#[derive(Debug)]
+struct Peer {
+    events: mpsc::UnboundedSender<ConnectionEvent>,
+    waiting: Arc<Waiting>,
+}
+
+impl Peer {
+    /// Ignores errors from dropped connections that haven't yet been cleaned up
+    fn send(&self, event: ConnectionEvent) {
+        let _ = self.events.send(event);
+    }
+
+    fn receive(&self, size: usize, event: proto::ConnectionEvent) {
+        if let Some(event) = self.waiting.keep(size, event) {
+            self.send(ConnectionEvent::Proto(event));
+        }
+    }
 }
 
 impl ConnectionSet {
@@ -631,8 +651,23 @@ impl ConnectionSet {
             })
             .unwrap();
         }
-        self.senders.insert(handle, send);
-        Connecting::new(handle, conn, self.sender.clone(), recv, socket, runtime)
+        let waiting = Arc::<Waiting>::default();
+        self.senders.insert(
+            handle,
+            Peer {
+                events: send,
+                waiting: waiting.clone(),
+            },
+        );
+        Connecting::new(
+            handle,
+            conn,
+            self.sender.clone(),
+            recv,
+            waiting,
+            socket,
+            runtime,
+        )
     }
 
     fn is_empty(&self) -> bool {
@@ -818,6 +853,7 @@ impl RecvState {
                         while !data.is_empty() {
                             let buf = data.split_to(meta.stride.min(data.len()));
                             let mut response_buffer = Vec::new();
+                            let size = buf.len();
                             match endpoint.handle_at(
                                 now,
                                 meta.addr,
@@ -837,15 +873,9 @@ impl RecvState {
                                     }
                                 }
                                 Some(DatagramEvent::ConnectionEvent(handle, mut event)) => {
-                                    // Ignoring errors from dropped connections that haven't yet been cleaned up
                                     received_connection_packet = true;
                                     event.quic_trace_record_enqueued();
-                                    let _ = self
-                                        .connections
-                                        .senders
-                                        .get_mut(&handle)
-                                        .unwrap()
-                                        .send(ConnectionEvent::Proto(event));
+                                    self.connections.senders[&handle].receive(size, event);
                                 }
                                 Some(DatagramEvent::Response(transmit)) => {
                                     respond(transmit, &response_buffer, socket);

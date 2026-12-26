@@ -1233,3 +1233,42 @@ async fn write_chunks_now() {
     // Datagrams the call built but did not send would be found lost and resent
     assert_eq!(server.stats().path.lost_packets, 0);
 }
+
+/// Acknowledgements for a connection that keeps sending with `write_chunks_now` wait for its
+/// next send, and nothing waits long once it stops.
+#[tokio::test]
+async fn acknowledgements_wait_for_the_next_send() {
+    let _guard = subscribe();
+    let endpoint = endpoint();
+    let (client, server) = tokio::join!(
+        endpoint
+            .connect(endpoint.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { endpoint.accept().await.unwrap().await }
+    );
+    let (client, server) = (client.unwrap(), server.unwrap());
+    let object = Bytes::from(gen_data(3000, 7));
+    let mut send = server.open_uni().await.unwrap();
+    let mut waited = 0;
+    for _ in 0..20 {
+        let written = send.write_chunks_now(&mut [object.clone()]).unwrap();
+        assert_eq!(written.bytes, object.len());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        waited += (server.waiting() > 0) as usize;
+    }
+    assert!(waited > 5, "acknowledgements waited after {waited} sends");
+
+    // As small as an acknowledgement, and the server sends nothing more
+    let mut small = client.open_uni().await.unwrap();
+    small.write_all(b"hi").await.unwrap();
+    let accepted = tokio::time::timeout(Duration::from_millis(500), server.accept_uni());
+    accepted.await.expect("the datagram waited").unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(server.waiting(), 0);
+    assert_eq!(server.stats().path.lost_packets, 0);
+
+    send.finish().unwrap();
+    let mut recv = client.accept_uni().await.unwrap();
+    let received = recv.read_to_end(20 * object.len()).await.unwrap();
+    assert!(received == object.repeat(20));
+}

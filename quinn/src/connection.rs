@@ -46,6 +46,7 @@ impl Connecting {
         conn: proto::Connection,
         endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
         conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
+        waiting: Arc<Waiting>,
         socket: Arc<dyn AsyncUdpSocket>,
         runtime: Arc<dyn Runtime>,
     ) -> Self {
@@ -56,6 +57,7 @@ impl Connecting {
             conn,
             endpoint_events,
             conn_events,
+            waiting,
             on_handshake_data_send,
             on_connected_send,
             socket,
@@ -263,6 +265,7 @@ impl Future for ConnectionDriver {
         let conn = &mut *self.conn.state.lock("poll");
         let _guard = self.span.enter();
 
+        conn.handle_waiting(&self.conn.shared);
         if let Err(e) = conn.process_conn_events(&self.conn.shared, cx) {
             conn.terminate(e, &self.conn.shared);
             return Poll::Ready(Ok(()));
@@ -276,7 +279,11 @@ impl Future for ConnectionDriver {
 
         // If a timer expires, there might be more to transmit. When we transmit something, we
         // might need to reset a timer. Hence, we must loop until neither happens.
+        conn.quiet = std::mem::take(&mut conn.sent) && conn.inner.awaits_only_acks();
         keep_going |= conn.drive_timer(cx);
+        if conn.quiet {
+            conn.waiting.open();
+        }
         conn.forward_endpoint_events();
         conn.forward_app_events(&self.conn.shared);
 
@@ -918,6 +925,7 @@ impl ConnectionRef {
         conn: proto::Connection,
         endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
         conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
+        waiting: Arc<Waiting>,
         on_handshake_data: oneshot::Sender<()>,
         on_connected: oneshot::Sender<bool>,
         socket: Arc<dyn AsyncUdpSocket>,
@@ -935,6 +943,9 @@ impl ConnectionRef {
                 timer: None,
                 timer_deadline: None,
                 conn_events,
+                waiting,
+                sent: false,
+                quiet: false,
                 endpoint_events,
                 blocked_writers: FxHashMap::default(),
                 blocked_readers: FxHashMap::default(),
@@ -1026,6 +1037,69 @@ pub(crate) struct ConnectionInner {
     quic_trace_connection_id: u64,
 }
 
+/// Acknowledgements that wait for the next [`State::send_now`] instead of waking the driver
+///
+/// A connection that sends often from another thread gets about one acknowledgement for each
+/// send, and waking a task for it costs more than handling it. The driver's timer takes in what
+/// waits if no send does.
+#[derive(Debug, Default)]
+pub(crate) struct Waiting(std::sync::Mutex<WaitingState>);
+
+#[derive(Debug, Default)]
+struct WaitingState {
+    open: bool,
+    /// The size of the last datagram received
+    size: usize,
+    datagrams: Vec<proto::ConnectionEvent>,
+}
+
+impl Waiting {
+    /// Little but an acknowledgement fits in this many bytes
+    const MAX_SIZE: usize = 100;
+
+    /// Keeps `event`, a datagram of `size` bytes, or gives it back for the driver
+    ///
+    /// Only its size can be seen before it is decrypted. The acknowledgement that first shows a
+    /// packet missing lists one more range than the one before, which takes 2 bytes or more, and
+    /// its delay field can take 1 more by itself. So one that grew by 2 goes to the driver, which
+    /// sends what was lost without waiting. Guessing wrong costs a wakeup, or the wait.
+    pub(crate) fn keep(
+        &self,
+        size: usize,
+        event: proto::ConnectionEvent,
+    ) -> Option<proto::ConnectionEvent> {
+        let mut waiting = self.0.lock().unwrap();
+        let last = std::mem::replace(&mut waiting.size, size);
+        if waiting.open && size <= Self::MAX_SIZE.min(last + 1) {
+            waiting.datagrams.push(event);
+            return None;
+        }
+        // Later ones must not pass it
+        waiting.open = false;
+        Some(event)
+    }
+
+    fn open(&self) {
+        self.0.lock().unwrap().open = true;
+    }
+
+    fn close(&self) -> Vec<proto::ConnectionEvent> {
+        let mut waiting = self.0.lock().unwrap();
+        waiting.open = false;
+        std::mem::take(&mut waiting.datagrams)
+    }
+}
+
+#[cfg(test)]
+impl Connection {
+    /// How many datagrams wait for the next send
+    pub(crate) fn waiting(&self) -> usize {
+        let conn = self.0.state.lock("waiting");
+        let waiting = conn.waiting.0.lock().unwrap();
+        waiting.datagrams.len()
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Shared {
     /// Notified when new streams may be locally initiated due to an increase in stream ID flow
@@ -1050,6 +1124,12 @@ pub(crate) struct State {
     timer: Option<Pin<Box<dyn AsyncTimer>>>,
     timer_deadline: Option<Instant>,
     conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
+    /// Datagrams from before those in `conn_events`, while `quiet`
+    waiting: Arc<Waiting>,
+    /// `send_now` ran since the driver did, so it may again soon
+    sent: bool,
+    /// Acknowledgements wait for the next `send_now`, and the timer allows for that
+    quiet: bool,
     endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
     pub(crate) blocked_writers: FxHashMap<StreamId, Waker>,
     pub(crate) blocked_readers: FxHashMap<StreamId, Waker>,
@@ -1217,16 +1297,59 @@ impl State {
                 });
             end_quic_trace_send(trace, sent, ok);
         });
-        // The driver arms the loss-detection timer and sends what the congestion window left;
-        // waking it per call would cost the thread switch this path exists to avoid
-        let deadline = self.timer_deadline;
-        if self.inner.has_unsent(id)
-            || self
-                .inner
-                .poll_timeout()
-                .is_some_and(|t| deadline.is_none_or(|d| t < d))
-        {
+        // The driver sends what the congestion window left; waking it per call would cost the
+        // thread switch this path exists to avoid
+        self.sent = true;
+        self.quiet = self.inner.awaits_only_acks();
+        self.wake_if_due();
+        if self.quiet {
+            self.waiting.open();
+        }
+    }
+
+    /// Handles the acknowledgements that waited, and has later ones go to the driver
+    pub(crate) fn handle_waiting(&mut self, shared: &Shared) {
+        let datagrams = self.waiting.close();
+        self.quiet = false;
+        if datagrams.is_empty() {
+            return;
+        }
+        for datagram in datagrams {
+            self.inner.handle_event(datagram);
+        }
+        self.forward_endpoint_events();
+        self.forward_app_events(shared);
+        // The caller sees to the timer: the driver next, or `send_now`
+        if self.inner.is_closed() || self.inner.wants_transmit() {
             self.wake();
+        }
+    }
+
+    /// Wakes the driver if it has something to send, and otherwise only moves its timer, which
+    /// still wakes the driver when it runs out
+    fn wake_if_due(&mut self) {
+        let target = self.inner.poll_timeout().map(|t| self.timer_target(t));
+        let unarmed = target.is_some() && self.timer_deadline.is_none();
+        if self.inner.is_closed() || self.inner.wants_transmit() || unarmed {
+            self.wake();
+        } else if let (Some(target), Some(timer)) = (target, &mut self.timer) {
+            if self.timer_deadline != Some(target) {
+                timer.as_mut().reset(target);
+                self.timer_deadline = Some(target);
+            }
+        }
+    }
+
+    /// When the driver's timer should run for what the connection has to do at `deadline`
+    fn timer_target(&self, deadline: Instant) -> Instant {
+        // Time for the next send to take in the acknowledgements that would call the timeout off:
+        // the interval of 30 frames a second is 33 ms, and a probe timeout is 25 or more
+        const SLACK: Duration = Duration::from_millis(25);
+        // Small datagrams that are not acknowledgements wait too, but not for a long timeout
+        const LONGEST: Duration = Duration::from_millis(50);
+        match self.quiet {
+            true => deadline.min(self.runtime.now() + LONGEST) + SLACK,
+            false => deadline,
         }
     }
 
@@ -1414,6 +1537,7 @@ impl State {
             return true;
         }
 
+        let deadline = self.timer_target(deadline);
         match &mut self.timer {
             // Avoid resetting the timer when the deadline is unchanged.
             Some(delay) if self.timer_deadline != Some(deadline) => {

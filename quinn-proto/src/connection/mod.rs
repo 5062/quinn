@@ -784,10 +784,29 @@ impl Connection {
         self.path.sending_ecn.then_some(EcnCodepoint::Ect0)
     }
 
-    /// Whether stream `id` has data not yet sent once, which
-    /// [`offload_build`](Self::offload_build) leaves when the congestion window fills
-    pub fn has_unsent(&self, id: StreamId) -> bool {
-        self.streams.has_unsent(id)
+    /// Whether [`poll_transmit`](Self::poll_transmit) has something to send, though congestion
+    /// control or pacing may hold it back
+    pub fn wants_transmit(&self) -> bool {
+        self.close
+            || SpaceId::iter().any(|space| {
+                !self
+                    .space_can_send(space, self.path.current_mtu().into())
+                    .is_empty()
+            })
+    }
+
+    /// Whether the connection has packets in flight and waits only for their acknowledgement:
+    /// it has nothing to send, owes the peer none itself, and no packet looks lost so far
+    ///
+    /// Such a connection can take in its acknowledgements somewhat late.
+    pub fn awaits_only_acks(&self) -> bool {
+        self.path.in_flight.ack_eliciting > 0
+            && !self.state.is_closed()
+            && !self.wants_transmit()
+            && self.loss_time_and_space().is_none()
+            && [Timer::Pacing, Timer::MaxAckDelay]
+                .iter()
+                .all(|&timer| self.timers.get(timer).is_none())
     }
 
     fn offload_build_packets(
